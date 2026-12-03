@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="RasterPipeline.vcxproj" Id="23807c0f-fe18-476d-a777-1d1d568551ff" />
+</Solution>
