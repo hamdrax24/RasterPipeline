@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::string MODEL_PATH = "models\\stanford-bunny.obj";
+const std::string MODEL_PATH = "models\\teapot.obj";
 
 struct Vertex
 {

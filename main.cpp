@@ -30,7 +30,7 @@ int main(int argc, char* args[])
 	std::thread rasterthread;
 	
 	SetThreadAffinityMask(GetCurrentThread(), 0x1);
-	SetThreadAffinityMask(rasterthread.native_handle(), 0x2);
+	SetThreadAffinityMask(rasterthread.native_handle(), 0x4);
 
 	LoadModel(g_vertexbuffer, g_indexbuffer);
 	
