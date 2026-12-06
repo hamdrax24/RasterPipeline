@@ -42,7 +42,9 @@ int main(int argc, char* args[])
 
 	uint32_t m_trianglecount = g_indexbuffer.size() / 3;
 
-	m_tileoutput = (rastertile*)malloc(1048576 * sizeof(rastertile));
+
+	m_tileoutput[0] = (rastertile*)malloc(524288 * sizeof(rastertile));
+	m_tileoutput[1] = (rastertile*)malloc(524288 * sizeof(rastertile));
 	m_activetiles = (int*)malloc(m_blockswidth * m_blocksheight * sizeof(int));
 	m_tilecoverage = (uint64_t*)malloc(m_blockswidth * m_blocksheight * sizeof(uint64_t));
 
@@ -83,6 +85,7 @@ int main(int argc, char* args[])
 			float angle = 0;
 			float angledt = M_PI / 1024.0f;
 			
+
 			//Hack to get window to stay up
 			SDL_Event e; bool quit = false;
 			while (quit == false)
@@ -94,24 +97,22 @@ int main(int argc, char* args[])
 				projviewmatrix = XMMatrixMultiply(worldwatrix, g_projviewmatrix);
 
 				rescalematrix(mvp);
-				
 
 				// Clear surface
 				SDL_FillRect(screensurface, nullptr, 0xff000000);
 				clear();
 
-				auto raster_start = std::chrono::high_resolution_clock::now();
 
 				// Control variables
 				m_rasterstate = 1;
-				
+
+				auto raster_start = std::chrono::high_resolution_clock::now();
+
 				blit_main((int*)screensurface->pixels, screensurface->pitch);
 
 				auto raster_duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - raster_start);
 				
 				std::cout << "Raster time: " << raster_duration.count() << " microseconds \n";
-
-				
 
 				SDL_UpdateWindowSurface(sdlwindow);
 				angle += angledt;
@@ -123,7 +124,8 @@ int main(int argc, char* args[])
 
 	rasterthread.join();
 
-	free(m_tileoutput);
+	free(m_tileoutput[0]);
+	free(m_tileoutput[1]);
 	free(m_activetiles);
 	free(m_tilecoverage);
 

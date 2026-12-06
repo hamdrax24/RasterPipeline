@@ -262,8 +262,8 @@ void precompute_coverage_table(uint64_t* table)
 };
 
 // Const Values
-const int32_t m_width = 1280;
-const int32_t m_height = 1024;
+const int32_t m_width = 1920;
+const int32_t m_height = 1080;
 
 void rescalematrix(float* matrix)
 {
@@ -301,7 +301,7 @@ const int32_t m_blocksheight = m_height / m_blocksize;
 int* m_activetiles;
 uint64_t m_coveragetable[1056];
 uint64_t* m_tilecoverage;
-rastertile* m_tileoutput;
+rastertile* m_tileoutput[2];
 
 
 
@@ -309,8 +309,10 @@ alignas(64) rastervertex m_tiangleoutput[1024 * 3];
 alignas(64) volatile uint32_t m_rasterstate = 3; // 0 - Exit, 1 - Start, 2 - Raster Done, 3 - Blit Done
 alignas(64) volatile int32_t m_activetilecount = 0;
 alignas(64) volatile int32_t m_trianglecount = 0;
-alignas(64) volatile int32_t m_tilecount = 0;
+alignas(64) volatile int32_t m_tilecount[2] = { 0, 0 };
 alignas(64) volatile int32_t m_blitcount = 0;
+volatile int32_t m_mergecount = 1;
+volatile int32_t m_mergeind = 0;
 
 void clear()
 {
@@ -331,7 +333,7 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
 
     while (m_rasterstate)
     {
-        while (m_rasterstate && (m_rasterstate == 1) && (m_tilecount >= 0))
+        while (m_rasterstate && (m_rasterstate == 1) && (m_tilecount[0] >= 0))
         {
             int processedcount = 0;
             int* indexbuffer = index_buffer;
@@ -681,16 +683,15 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
 
                             for (int x = _minx; x < _maxx; x += m_blocksize)
                             {
+                                int outputind = ((coord >> 16) ^ coord) & 0x1;
+
+                                rastertile* outputptr = m_tileoutput[outputind];
                                 const __m128i maxoff = _mm_set1_epi32(31);
 
                                 __m128i output = _mm_set_epi32(m_trianglecount, coord, ~0, ~0);
 
                                 __m128i trivialrej = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge));
                                 __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
-
-                                //No hi-z; performs x4 worse
-                                //int indexcoord = ((coord >> 16) * m_blockswidth) + (coord & 0xff);
-                                //__m128i earlytest = _mm_set_epi64x(~0, ~m_tilecoverage[indexcoord]);
 
                                 if (_mm_testz_si128(trivialrej, trivialrej))
                                 {
@@ -732,16 +733,13 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                                         output = _mm_blend_epi32(output, mask2, 0x03);
                                     }
 
-                                    // Early test; If our mask is empty don't output anything
-                                    //output = _mm_and_si128(output, earlytest);
+                                    _mm_store_si128(&outputptr[m_tilecount[outputind]].alias, output);
 
-                                    _mm_store_si128(&m_tileoutput[m_tilecount].alias, output);
-
-                                    // Only increase count when coverage mask is not 0 (will be useful for hi-z)
+                                    // Only increase count when coverage mask is not empty
                                     __m128i emptymask = _mm_blend_epi32(_mm_setzero_si128(), output, 0x03);
                                     bool valid = !_mm_testz_si128(emptymask, emptymask);
 
-                                    m_tilecount += valid;
+                                    m_tilecount[outputind] += valid;
                                     validcount += valid;
                                 }
 
@@ -761,7 +759,9 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                 indexbuffer += indexcount;
             }
 
-            m_tilecount = -m_tilecount;
+            m_tilecount[0] = -m_tilecount[0];
+            m_tilecount[1] = -m_tilecount[1];
+            //m_mergecount = 2;
         }
 
         while (m_rasterstate && (m_rasterstate == 2))
@@ -789,7 +789,7 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     int* outputbuffer = outputbuffer_row;
 
                     const __m256 zero = _mm256_castsi256_ps(_mm256_setzero_si256());
-                    const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(~0));
+                    const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(0x00007F00));
 
                     __m256i transposemask = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mask)), 24);
 
@@ -829,10 +829,61 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
 };
 
 void blit_main(int* colorbuffer, int pitch)
-{        
-    int processedtiles = 0;
-    int cachedtilecount = 0;
+{
+    int tileind = 0;
+    int processedtiles[2] = { 0, 0 };
 
+    
+    while (m_rasterstate && (m_rasterstate == 1))
+    {
+        int cachedtilecount = m_tilecount[tileind];
+        int cachedprocessedtiles = processedtiles[tileind];
+
+        rastertile* inputind = m_tileoutput[tileind];
+
+        while (cachedprocessedtiles < abs(cachedtilecount))
+        {
+            rastertile tile = inputind[cachedprocessedtiles++];
+
+            uint64_t mask = tile.mask;
+
+            int index = tile.coord;
+            int _x = index & 0xff;
+            int _y = index >> 16;
+            index = (_y * m_blockswidth) + _x;
+
+            uint64_t currentcoverage = m_tilecoverage[index];
+
+            m_activetiles[m_activetilecount] = tile.coord;
+            m_activetilecount += (currentcoverage == 0);
+
+            m_tilecoverage[index] = currentcoverage | tile.mask;
+        }
+
+        processedtiles[tileind] = abs(cachedprocessedtiles);
+        tileind = (tileind + m_mergecount) & 0x1;
+
+        // Chech if the raster has stopped outputting tiles
+        if (cachedtilecount < 0)
+        {
+            if (m_mergecount == 1)
+            { 
+                m_mergecount = 2;
+            }
+            else
+            {
+                m_mergecount = 1;
+                m_tilecount[0] = 0;
+                m_tilecount[1] = 0;
+
+                m_trianglecount = 0;
+                InterlockedCompareExchange(&m_rasterstate, 2, 1); // Needed so we don't overwrite when renderstate == 0
+
+                break;
+            }
+        };
+    }
+/*
     while (m_rasterstate && (m_rasterstate == 1))
     {
         cachedtilecount = m_tilecount;
@@ -864,7 +915,8 @@ void blit_main(int* colorbuffer, int pitch)
             InterlockedCompareExchange(&m_rasterstate, 2, 1); // Needed so we don't overwrite when renderstate == 0
         };
     }
-    
+  */  
+
     while (m_rasterstate && (m_rasterstate == 2))
     {
         int prevbatchcount = 0;
@@ -890,7 +942,7 @@ void blit_main(int* colorbuffer, int pitch)
                 int* outputbuffer = outputbuffer_row;
 
                 const __m256 zero = _mm256_castsi256_ps(_mm256_setzero_si256());
-                const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(~0));
+                const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(0x007F0000));
 
                 __m256i transposemask = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mask)), 24);
 
@@ -915,6 +967,7 @@ void blit_main(int* colorbuffer, int pitch)
         //We were the last to finish so handle cleanup
         if ((m_activetilecount - prevbatchcount) > -256)
         {
+            m_mergecount = 1;
             m_blitcount = 0;
             m_activetilecount = 0;
             InterlockedCompareExchange(&m_rasterstate, 3, 2);
