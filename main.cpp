@@ -45,6 +45,7 @@ int main(int argc, char* args[])
 
 	m_tileoutput[0] = (rastertile*)malloc(524288 * sizeof(rastertile));
 	m_tileoutput[1] = (rastertile*)malloc(524288 * sizeof(rastertile));
+	m_tileframebuffer = (int*)malloc(m_blockswidth * m_blocksheight * sizeof(int) * 64);
 	m_activetiles = (int*)malloc(m_blockswidth * m_blocksheight * sizeof(int));
 	m_tilecoverage = (uint64_t*)malloc(m_blockswidth * m_blocksheight * sizeof(uint64_t));
 
@@ -68,7 +69,7 @@ int main(int argc, char* args[])
 		XMMATRIX projviewmatrix = g_projviewmatrix;
 		float* mvp = reinterpret_cast<float*>(&projviewmatrix);
 
-		rescalematrix(mvp);
+		rescale_matrix(mvp);
 
 		if (sdlwindow == NULL)
 		{
@@ -96,7 +97,7 @@ int main(int argc, char* args[])
 				XMMATRIX worldwatrix = XMMatrixMultiply(XMMatrixRotationZ(angle), g_scalematrix);
 				projviewmatrix = XMMatrixMultiply(worldwatrix, g_projviewmatrix);
 
-				rescalematrix(mvp);
+				rescale_matrix(mvp);
 
 				// Clear surface
 				SDL_FillRect(screensurface, nullptr, 0xff000000);
@@ -114,6 +115,7 @@ int main(int argc, char* args[])
 				
 				std::cout << "Raster time: " << raster_duration.count() << " microseconds \n";
 
+				blit_to_screen((int*)screensurface->pixels, screensurface->pitch);
 				SDL_UpdateWindowSurface(sdlwindow);
 				angle += angledt;
 			}
@@ -126,6 +128,7 @@ int main(int argc, char* args[])
 
 	free(m_tileoutput[0]);
 	free(m_tileoutput[1]);
+	free(m_tileframebuffer);
 	free(m_activetiles);
 	free(m_tilecoverage);
 

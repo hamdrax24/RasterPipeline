@@ -262,10 +262,10 @@ void precompute_coverage_table(uint64_t* table)
 };
 
 // Const Values
-const int32_t m_width = 1920;
-const int32_t m_height = 1080;
+const int32_t m_width = 1024;
+const int32_t m_height = 1024;
 
-void rescalematrix(float* matrix)
+void rescale_matrix(float* matrix)
 {
 
     __m128 mat0 = _mm_loadu_ps(matrix + 0);
@@ -301,6 +301,7 @@ const int32_t m_blocksheight = m_height / m_blocksize;
 int* m_activetiles;
 uint64_t m_coveragetable[1056];
 uint64_t* m_tilecoverage;
+int* m_tileframebuffer;
 rastertile* m_tileoutput[2];
 
 
@@ -308,20 +309,61 @@ rastertile* m_tileoutput[2];
 alignas(64) rastervertex m_tiangleoutput[1024 * 3];
 alignas(64) volatile uint32_t m_rasterstate = 3; // 0 - Exit, 1 - Start, 2 - Raster Done, 3 - Blit Done
 alignas(64) volatile int32_t m_activetilecount = 0;
-alignas(64) volatile int32_t m_trianglecount = 0;
-alignas(64) volatile int32_t m_tilecount[2] = { 0, 0 };
 alignas(64) volatile int32_t m_blitcount = 0;
+int32_t m_trianglecount = 0;
+int32_t m_tilecount[2] = { 0, 0 };
 volatile int32_t m_mergecount = 1;
 volatile int32_t m_mergeind = 0;
 
 void clear()
 {
-    m_activetilecount = 0;
+    const __m256 zero = _mm256_castsi256_ps(_mm256_setzero_si256());
 
     for (int i = 0; i < m_blockswidth * m_blocksheight; i++)
     {
         m_tilecoverage[i] = 0;
+        int* clearptr = m_tileframebuffer + i * 64;
+
+        _mm256_store_ps((float*)clearptr, zero);
+        _mm256_store_ps((float*)clearptr + 8, zero);
+        _mm256_store_ps((float*)clearptr + 16, zero);
+        _mm256_store_ps((float*)clearptr + 24, zero);
+        _mm256_store_ps((float*)clearptr + 32, zero);
+        _mm256_store_ps((float*)clearptr + 40, zero);
+        _mm256_store_ps((float*)clearptr + 48, zero);
+        _mm256_store_ps((float*)clearptr + 56, zero);
     };
+};
+
+
+void blit_to_screen(int* colorbuffer, int pitch)
+{
+    for (int y = 0; y < m_blocksheight; y++)
+    {
+        for (int x = 0; x < m_blocksheight; x++)
+        {
+            int index = ((y * m_blockswidth) + x) * 64;
+
+            int* outputptr = colorbuffer + (x * m_blocksize) + (y * m_blocksize * (pitch >> 2));
+            int* inputptr = m_tileframebuffer + index;
+
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 8)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 16)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 24)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 32)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 40)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 48)));
+            (char*&)outputptr += pitch;
+            _mm256_store_ps((float*)outputptr, _mm256_load_ps((float*)(inputptr + 56)));
+        }
+    }
 };
 
 // Main Functions
@@ -684,8 +726,9 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                             for (int x = _minx; x < _maxx; x += m_blocksize)
                             {
                                 int outputind = ((coord >> 16) ^ coord) & 0x1;
-
+                                int* tilecount = m_tilecount + outputind;
                                 rastertile* outputptr = m_tileoutput[outputind];
+
                                 const __m128i maxoff = _mm_set1_epi32(31);
 
                                 __m128i output = _mm_set_epi32(m_trianglecount, coord, ~0, ~0);
@@ -733,13 +776,13 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                                         output = _mm_blend_epi32(output, mask2, 0x03);
                                     }
 
-                                    _mm_store_si128(&outputptr[m_tilecount[outputind]].alias, output);
+                                    _mm_store_si128(&outputptr[*tilecount].alias, output);
 
                                     // Only increase count when coverage mask is not empty
                                     __m128i emptymask = _mm_blend_epi32(_mm_setzero_si128(), output, 0x03);
                                     bool valid = !_mm_testz_si128(emptymask, emptymask);
 
-                                    m_tilecount[outputind] += valid;
+                                    *tilecount += valid;
                                     validcount += valid;
                                 }
 
@@ -785,29 +828,21 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     index = (_y * m_blockswidth) + _x;
                     uint64_t mask = m_tilecoverage[index];
 
-                    int* outputbuffer_row = colorbuffer + (_x * m_blocksize) + (_y * m_blocksize * (pitch >> 2));
-                    int* outputbuffer = outputbuffer_row;
+                    int* outputptr = m_tileframebuffer + (_x + (_y * m_blockswidth)) * 64;
 
                     const __m256 zero = _mm256_castsi256_ps(_mm256_setzero_si256());
-                    const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(0x00007F00));
+                    const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(0x007F0000));
 
                     __m256i transposemask = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mask)), 24);
 
-                    _mm256_store_ps((float*)outputbuffer, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(transposemask)));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 8, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 1))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 16, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 2))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 24, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 3))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 32, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 4))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 40, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 5))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 48, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 6))));
-                    //(char*&)outputbuffer += pitch;
-                    _mm256_store_ps((float*)outputbuffer + 56, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 7))));
+                    _mm256_store_ps((float*)outputptr, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(transposemask)));
+                    _mm256_store_ps((float*)outputptr + 8, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 1))));
+                    _mm256_store_ps((float*)outputptr + 16, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 2))));
+                    _mm256_store_ps((float*)outputptr + 24, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 3))));
+                    _mm256_store_ps((float*)outputptr + 32, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 4))));
+                    _mm256_store_ps((float*)outputptr + 40, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 5))));
+                    _mm256_store_ps((float*)outputptr + 48, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 6))));
+                    _mm256_store_ps((float*)outputptr + 56, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 7))));
                 }
             }
 
@@ -938,29 +973,21 @@ void blit_main(int* colorbuffer, int pitch)
                 index = (_y * m_blockswidth) + _x;
                 uint64_t mask = m_tilecoverage[index];
 
-                int* outputbuffer_row = colorbuffer + (_x * m_blocksize) + (_y * m_blocksize * (pitch >> 2));
-                int* outputbuffer = outputbuffer_row;
+                int* outputptr = m_tileframebuffer + (_x + (_y * m_blockswidth)) * 64;
 
                 const __m256 zero = _mm256_castsi256_ps(_mm256_setzero_si256());
                 const __m256 one = _mm256_castsi256_ps(_mm256_set1_epi32(0x007F0000));
 
                 __m256i transposemask = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mask)), 24);
 
-                _mm256_store_ps((float*)outputbuffer, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(transposemask)));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 8, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 1))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 16, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 2))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 24, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 3))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 32, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 4))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 40, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 5))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 48, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 6))));
-                //(char*&)outputbuffer += pitch;
-                _mm256_store_ps((float*)outputbuffer + 56, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 7))));
+                _mm256_store_ps((float*)outputptr, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(transposemask)));
+                _mm256_store_ps((float*)outputptr + 8, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 1))));
+                _mm256_store_ps((float*)outputptr + 16, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 2))));
+                _mm256_store_ps((float*)outputptr + 24, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 3))));
+                _mm256_store_ps((float*)outputptr + 32, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 4))));
+                _mm256_store_ps((float*)outputptr + 40, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 5))));
+                _mm256_store_ps((float*)outputptr + 48, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 6))));
+                _mm256_store_ps((float*)outputptr + 56, _mm256_blendv_ps(zero, one, _mm256_castsi256_ps(_mm256_slli_epi32(transposemask, 7))));
             }
         }
 
