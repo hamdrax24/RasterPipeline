@@ -31,6 +31,20 @@ union rastervertex
     __m128i alias;
 };
 
+union rasterzplane
+{
+    struct
+    {
+        float planedx;
+        float planedy;
+        float planez;
+        short x;
+        short y;
+    };
+
+    __m128 alias;
+};
+
 // Const Values
 const int32_t m_width = 1920;
 const int32_t m_height = 1080;
@@ -44,7 +58,7 @@ uint64_t* m_tilecoverage;
 uint16_t* m_depthbuffer;
 rastertile* m_tileoutput;
 
-alignas(64) rastervertex* m_triangleoutput;
+alignas(64) rasterzplane* m_triangleoutput;
 alignas(64) volatile uint32_t m_rasterstate = 3; // 0 - Exit, 1 - Start, 2 - Raster Done, 3 - Blit Done
 alignas(64) volatile int32_t m_activetilecount = 0;
 alignas(64) volatile int32_t m_blitcount = 0;
@@ -399,6 +413,15 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     _mm256_store_ps(transformedcache + j * 4 + 24, vertex67);
                 }
 
+                const __m256i alignblock = _mm256_set1_epi32(-(m_blocksize << 4));
+                const __m256i offsetblock = _mm256_set1_epi32(m_blocksize << 3);
+
+                const __m256i screenminx = _mm256_set1_epi32(-m_width << 3);
+                const __m256i screenmaxx = _mm256_set1_epi32(m_width << 3);
+
+                const __m256i screenminy = _mm256_set1_epi32(-m_height << 3);
+                const __m256i screenmaxy = _mm256_set1_epi32(m_height << 3);
+
                 // Rasterize triangles
                 for (int k = 0; k < batchsize; k += 8)
                 {
@@ -453,11 +476,40 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     __m256i ix2 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(x2, invz2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     __m256i iy2 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(y2, invz2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 
+                    // Compute depth plane
 
-                    __m128i vertex0[8], vertex1[8], vertex2[8];
-                    transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
-                    transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
-                    transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
+                    __m256i planex = _mm256_and_si256(alignblock, ix0);
+                    __m256i planey = _mm256_and_si256(alignblock, iy0);
+
+                    __m256 offsetx = _mm256_cvtepi32_ps(_mm256_sub_epi32(planex, ix0));
+                    __m256 offsety = _mm256_cvtepi32_ps(_mm256_sub_epi32(planey, iy0));
+
+                    planex = _mm256_srai_epi32(_mm256_add_epi32(planex, screenmaxx), 7);
+                    planey = _mm256_srai_epi32(_mm256_add_epi32(planey, screenmaxy), 7);
+
+                    // Move start coord form [-(w,h), (w,h)] / 2 to [ (0,0), (w,h) ] to align with tile coord
+                    __m256i planecoord = _mm256_or_si256(_mm256_and_si256(planex, _mm256_set1_epi32(0x0000ffff)), _mm256_slli_epi32(planey, 16));
+
+                    __m256 px1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(ix1, ix0));
+                    __m256 px2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(ix2, ix0));
+                    __m256 py1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(iy1, iy0));
+                    __m256 py2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(iy2, iy0));
+                    __m256 pz1 = _mm256_sub_ps(invz1, invz0);
+                    __m256 pz2 = _mm256_sub_ps(invz2, invz0);
+
+                    __m256 d = _mm256_fmsub_ps(px1, py2, _mm256_mul_ps(py1, px2));
+                    __m256 planedx = _mm256_div_ps(_mm256_fmsub_ps(pz1, py2, _mm256_mul_ps(py1, pz2)), d);
+                    __m256 planedy = _mm256_div_ps(_mm256_fmsub_ps(px1, pz2, _mm256_mul_ps(pz1, px2)), d);
+
+                    __m256 planez = _mm256_fmadd_ps(planedx, offsetx, _mm256_fmadd_ps(planedy, offsety, invz0));
+                    
+                    __m128 depthplane[8];
+                    transpose256(planedx, planedy, planez, _mm256_castsi256_ps(planecoord), depthplane);
+
+                    //__m128i vertex0[8], vertex1[8], vertex2[8];
+                    //transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
+                    //transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
+                    //transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
 
                     //Get bounding box of vertices
                     __m256i iminx = _mm256_min_epi32(ix0, _mm256_min_epi32(ix1, ix2));
@@ -465,12 +517,6 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
 
                     __m256i imaxx = _mm256_max_epi32(ix0, _mm256_max_epi32(ix1, ix2));
                     __m256i imaxy = _mm256_max_epi32(iy0, _mm256_max_epi32(iy1, iy2));
-
-                    const __m256i screenminx = _mm256_set1_epi32(-m_width << 3);
-                    const __m256i screenmaxx = _mm256_set1_epi32(m_width << 3);
-
-                    const __m256i screenminy = _mm256_set1_epi32(-m_height << 3);
-                    const __m256i screenmaxy = _mm256_set1_epi32(m_height << 3);
 
                     iminx = _mm256_min_epi32(_mm256_max_epi32(iminx, screenminx), screenmaxx);
                     iminy = _mm256_min_epi32(_mm256_max_epi32(iminy, screenminy), screenmaxy);
@@ -502,9 +548,6 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     {
                         continue;
                     }
-
-                    const __m256i alignblock = _mm256_set1_epi32(-(m_blocksize << 4));
-                    const __m256i offsetblock = _mm256_set1_epi32(m_blocksize << 3);
 
                     // Align to 8x8 block, add offset to start in middle of 8x8 block
                     iminx = _mm256_add_epi32(_mm256_and_epi32(alignblock, iminx), offsetblock);
@@ -628,9 +671,12 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                         int coordrow = (_y << 16) + _x;
 
                         // Store triangle verticies
-                        _mm_store_si128(&m_triangleoutput[m_trianglecount * 3].alias, vertex0[indextransposed]);
-                        _mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 1].alias, vertex1[indextransposed]);
-                        _mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 2].alias, vertex2[indextransposed]);
+                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3].alias, vertex0[indextransposed]);
+                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 1].alias, vertex1[indextransposed]);
+                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 2].alias, vertex2[indextransposed]);
+
+                        // Store depth plane
+                        _mm_store_ps((float*)&m_triangleoutput[m_trianglecount].alias, depthplane[indextransposed]);
 
                         int validcount = 0; // Count how many tiles are valid
 
@@ -776,84 +822,59 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
     return;
 };
 
-void blit_main()
+void merge_main()
 {
     int processedtiles = 0;
-    int prevtriangleind = 0;
     int triangleindex = -1;
 
     __m256 startdepth = _mm256_setzero_ps();
     __m256 depthdx = _mm256_setzero_ps();
     __m256 depthdy = _mm256_setzero_ps();
-    int startx, starty;
+    int startx = 0, starty = 0;
 
     while (m_rasterstate && (m_rasterstate == 1))
     {
         int cachedtilecount = m_tilecount;
-
+        
         while (processedtiles < abs(cachedtilecount))
         {
-            rastertile tile = m_tileoutput[processedtiles];
-
-            //If we are on a different triangle perform setup
-            if (tile.triindex != triangleindex)
-            {
-                triangleindex = tile.triindex;
-
-                rastervertex v0 = m_triangleoutput[triangleindex * 3];
-                rastervertex v1 = m_triangleoutput[triangleindex * 3 + 1];
-                rastervertex v2 = m_triangleoutput[triangleindex * 3 + 2];
-
-                startx = -(m_blocksize << 4) & v0.x;
-                starty = -(m_blocksize << 4) & v0.y;
-
-                float offsetx = (startx - v0.x) * 0.0625f;
-                float offsety = (starty - v0.y) * 0.0625f;
-
-                // Move start coord form [-(w,h), (w,h)] / 2 to [ (0,0), (w,h) ] to align with tile coord
-                startx = (startx + (m_width << 3)) >> 7;
-                starty = (starty + (m_height << 3)) >> 7;
-
-                float x2 = (v2.x - v0.x) * 0.0625f;
-                float x1 = (v1.x - v0.x) * 0.0625f;
-                float y2 = (v2.y - v0.y) * 0.0625f;
-                float y1 = (v1.y - v0.y) * 0.0625f;
-                float z2 = v2.z - v0.z;
-                float z1 = v1.z - v0.z;
-
-                float d = (x1 * y2) - (y1 * x2);
-                float ddx = ((z1 * y2) - (y1 * z2)) / d;
-                float ddy = ((x1 * z2) - (z1 * x2)) / d;
-
-                depthdx = _mm256_set1_ps(ddx);
-                depthdy = _mm256_set1_ps(ddy);
-
-                startdepth =
-                    _mm256_fmadd_ps(depthdx, _mm256_setr_ps(offsetx + 0.5f, offsetx + 1.5f, offsetx + 2.5f, offsetx + 3.5f, offsetx + 0.5f, offsetx + 1.5f, offsetx + 2.5f, offsetx + 3.5f),
-                        _mm256_fmadd_ps(depthdy, _mm256_setr_ps(offsety + 0.5f, offsety + 0.5f, offsety + 0.5f, offsety + 0.5f, offsety + 1.5f, offsety + 1.5f, offsety + 1.5f, offsety + 1.5f),
-                            _mm256_set1_ps(v0.z)));
-
-                depthdx = _mm256_mul_ps(depthdx, _mm256_set1_ps(8.0f));
-                depthdy = _mm256_mul_ps(depthdy, _mm256_set1_ps(8.0f));
-            }
-
-            processedtiles++;
-
-            uint64_t blockmask = tile.mask;
+            rastertile tile = m_tileoutput[processedtiles++];
 
             int index = tile.coord;
             int _x = index & 0xff;
             int _y = index >> 16;
 
+            if (tile.triindex != triangleindex)
+            {
+                triangleindex = tile.triindex;
+
+                rasterzplane zplane = m_triangleoutput[tile.triindex];
+
+                depthdx = _mm256_set1_ps(zplane.planedx * 16.0f);
+                depthdy = _mm256_set1_ps(zplane.planedy * 16.0f);
+
+                startx = zplane.x;
+                starty = zplane.y;
+
+                startdepth = _mm256_fmadd_ps(depthdx, _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 0.5f, 1.5f, 2.5f, 3.5f),
+                                _mm256_fmadd_ps(depthdy, _mm256_setr_ps(0.5f, 0.5f, 0.5f, 0.5f, 1.5f, 1.5f, 1.5f, 1.5f),
+                                    _mm256_set1_ps(zplane.planez)));
+
+                depthdx = _mm256_mul_ps(depthdx, _mm256_set1_ps(8.0f));
+                depthdy = _mm256_mul_ps(depthdy, _mm256_set1_ps(8.0f));
+            }
+
+            uint64_t blockmask = tile.mask;
+
             __m256i* ptr = (__m256i*)(m_depthbuffer + (_x + (_y * m_blockswidth)) * 64);
 
-            const __m256i one = _mm256_set1_epi16(0x7F7F);
-
             __m256 depth0 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(_x - startx), _mm256_fmadd_ps(depthdy, _mm256_set1_ps(_y - starty), startdepth));
-
+            
             __m256 depth1 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(0.5f), depth0);
             __m256 depth8 = _mm256_add_ps(depthdy, depth0);
             __m256 depth9 = _mm256_add_ps(depthdy, depth1);
+
+            const __m256i one = _mm256_set1_epi32(0xffffffff);
 
             // Pack depth
             __m256i d0 = compressdepth(depth0, depth1);
@@ -890,7 +911,7 @@ void blit_main()
         }
 
         // Chech if the raster has stopped outputting tiles
-        if (cachedtilecount < 0)
+        if ((cachedtilecount < 0) && (-processedtiles == cachedtilecount))
         {
             m_tilecount = 0;
             m_trianglecount = 0;
