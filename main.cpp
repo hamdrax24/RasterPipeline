@@ -7,7 +7,7 @@
 using namespace DirectX;
 
 
-XMVECTOR g_cameraposition = XMVectorSet(5.0f, 5.0f, -3.0f, 1.0f);
+XMVECTOR g_cameraposition = XMVectorSet(5.0f, 5.0f, -5.0f, 1.0f);
 XMVECTOR g_camerato = XMVectorSet(0.0f, 0.0f, 0.0f, 0.0f);
 XMVECTOR g_cameradirection = XMVector3Normalize(g_camerato - g_cameraposition);
 XMVECTOR g_cameraup = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
@@ -42,10 +42,9 @@ int main(int argc, char* args[])
 
 	uint32_t m_trianglecount = g_indexbuffer.size() / 3;
 
-
-	m_tileoutput[0] = (rastertile*)malloc(524288 * sizeof(rastertile));
-	m_tileoutput[1] = (rastertile*)malloc(524288 * sizeof(rastertile));
-	m_tileframebuffer = (int*)malloc(m_blockswidth * m_blocksheight * sizeof(int) * 64);
+	m_tileoutput = (rastertile*)malloc(524288 * sizeof(rastertile));
+	m_depthbuffer = (uint16_t*)malloc(m_blockswidth * m_blocksheight * sizeof(uint16_t) * 64);
+	m_triangleoutput = (rastervertex*)malloc(524288 * sizeof(rastervertex));
 	m_activetiles = (int*)malloc(m_blockswidth * m_blocksheight * sizeof(int));
 	m_tilecoverage = (uint64_t*)malloc(m_blockswidth * m_blocksheight * sizeof(uint64_t));
 
@@ -109,7 +108,7 @@ int main(int argc, char* args[])
 
 				auto raster_start = std::chrono::high_resolution_clock::now();
 
-				blit_main((int*)screensurface->pixels, screensurface->pitch);
+				blit_main();
 
 				auto raster_duration = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - raster_start);
 				
@@ -126,9 +125,9 @@ int main(int argc, char* args[])
 
 	rasterthread.join();
 
-	free(m_tileoutput[0]);
-	free(m_tileoutput[1]);
-	free(m_tileframebuffer);
+	free(m_tileoutput);
+	free(m_triangleoutput);
+	free(m_depthbuffer);
 	free(m_activetiles);
 	free(m_tilecoverage);
 
