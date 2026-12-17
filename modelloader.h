@@ -55,7 +55,7 @@ void LoadModel(std::vector<float> &vbuff, std::vector<int32_t>& ibuff)
 
 				vbuff.push_back(vertex.x);
 				vbuff.push_back(vertex.z);
-				vbuff.push_back(vertex.y);
+				vbuff.push_back(-vertex.y);
 				vbuff.push_back(1.0f);
 			}
 
