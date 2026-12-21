@@ -12,7 +12,7 @@ XMVECTOR g_camerato = XMVectorSet(0.f, 0.f, 0.f, 0.f);
 XMVECTOR g_cameradirection = XMVector3Normalize(g_camerato - g_cameraposition);
 XMVECTOR g_cameraup = XMVectorSet(0.f, 0.f, 1.f, 0.f);
 
-XMMATRIX g_scalematrix = XMMatrixScaling(1.f, 1.f, 1.f);
+XMMATRIX g_scalematrix = XMMatrixScaling(15.f, 15.f, 15.f);
 XMMATRIX g_projmatrix = XMMatrixPerspectiveFovLH(45.0f, float(m_width) / float(m_height), 1.f, 15000.f);
 XMMATRIX g_viewmatrix = XMMatrixLookToLH(g_cameraposition, g_cameradirection, g_cameraup);
 XMMATRIX g_projviewmatrix = XMMatrixMultiply(g_viewmatrix, g_projmatrix);
