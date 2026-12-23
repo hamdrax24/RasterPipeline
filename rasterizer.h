@@ -36,9 +36,29 @@ struct rasterzplane
     short y;
 };
 
+struct triangleringbuffer
+{
+    alignas(64) volatile uint32_t m_readerindex = 0;
+    alignas(64) volatile uint32_t m_writerindex = 0;
+    __m128i* m_trianglebuffer;
+    const uint32_t m_buffercapacity = 4096;
+
+    triangleringbuffer()
+    {
+        m_readerindex = 0;
+        m_writerindex = 0;
+        m_trianglebuffer = (__m128i*)_aligned_malloc(4096 * 3 * sizeof(rastervertex), 16);
+    }
+
+    ~triangleringbuffer()
+    {
+        _aligned_free(m_trianglebuffer);
+    }
+};
+
 // Const Values
-const int32_t m_width = 1920;
-const int32_t m_height = 1080;
+const int32_t m_width = 1024;
+const int32_t m_height = 1024;
 const int32_t m_blocksize = 8;
 const int32_t m_blockswidth = m_width / m_blocksize;
 const int32_t m_blocksheight = m_height / m_blocksize;
@@ -47,12 +67,10 @@ constexpr int m_transform_batch_size = 1024;
 uint64_t m_coveragetable[1056];
 uint16_t* m_depthbuffer[2];
 uint16_t* m_hizbuffer[2];
-rastertile* m_tileoutput[2];
-rasterzplane* m_triangleoutput;
 
+triangleringbuffer m_geometrybuffer;
 alignas(64) volatile uint32_t m_processedtri = 0;
 alignas(64) volatile uint32_t m_rasterstate = 2; // 0 - Exit, 1 - Start, 2 - Done
-alignas(64) volatile uint32_t m_blitcount = 0;
 alignas(64) volatile uint32_t m_transformindex = 0;
 int32_t m_trianglecount = 0;
 int32_t m_tilecount[2] = { 0, 0 };
@@ -73,6 +91,19 @@ __forceinline void transpose256(__m256& A, __m256& B, __m256& C, __m256& D)
     B = _mm256_shuffle_ps(_Tmp0, _Tmp1, 0xDD);
     C = _mm256_shuffle_ps(_Tmp2, _Tmp3, 0x88);
     D = _mm256_shuffle_ps(_Tmp2, _Tmp3, 0xDD);
+}
+
+__forceinline void transpose128i(__m128i& A, __m128i& B, __m128i& C, __m128i& D)
+{
+    __m128i _Tmp3, _Tmp2, _Tmp1, _Tmp0;
+    _Tmp0 = _mm_unpacklo_epi32(A, B);
+    _Tmp1 = _mm_unpacklo_epi32(C, D);
+    _Tmp2 = _mm_unpackhi_epi32(A, B);
+    _Tmp3 = _mm_unpackhi_epi32(C, D);
+    A = _mm_unpacklo_epi64(_Tmp0, _Tmp1);
+    B = _mm_unpackhi_epi64(_Tmp0, _Tmp1);
+    C = _mm_unpacklo_epi64(_Tmp2, _Tmp3);
+    D = _mm_unpackhi_epi64(_Tmp2, _Tmp3);
 }
 
 __forceinline void transpose256(__m256 A, __m256 B, __m256 C, __m256 D, __m128 out[8])
@@ -125,6 +156,21 @@ __forceinline __m256i offsetmad256(__m256i A, __m256i B, __m256i C, __m256i D)
     __m256i _tmp1 = _mm256_srli_epi64(_mm256_add_epi64(_mm256_mul_epi32(_A, _B), _mm256_mul_epi32(_C, _D)), 4);
 
     return  _mm256_or_si256(_tmp0, _mm256_slli_epi64(_tmp1, 32));
+};
+
+__forceinline __m128i offsetmad128(__m128i A, __m128i B, __m128i C, __m128i D)
+{
+    const __m128i evnmask = _mm_set_epi32(0, -1, 0, -1);
+
+    __m128i _A = _mm_srli_epi64(A, 32);
+    __m128i _B = _mm_srli_epi64(B, 32);
+    __m128i _C = _mm_srli_epi64(C, 32);
+    __m128i _D = _mm_srli_epi64(D, 32);
+
+    __m128i _tmp0 = _mm_and_si128(_mm_srli_epi64(_mm_add_epi64(_mm_mul_epi32(A, B), _mm_mul_epi32(C, D)), 4), evnmask);
+    __m128i _tmp1 = _mm_srli_epi64(_mm_add_epi64(_mm_mul_epi32(_A, _B), _mm_mul_epi32(_C, _D)), 4);
+
+    return  _mm_or_si128(_tmp0, _mm_slli_epi64(_tmp1, 32));
 };
 
 __forceinline __m256i compressdepth(__m256 depthA, __m256 depthB)
@@ -249,21 +295,20 @@ void blit_clear(int* colorbuffer, int pitch)
         {
             int* outputptr = colorbuffer + (x * m_blocksize) + (y * m_blocksize * (pitch >> 2));
 
-            if (m_hizbuffer[m_swapindex ^ 1][y * m_blockswidth + x] == 1)
-            {
-                memset(outputptr, 0, 256);
-                continue;
-            }
-            
-            // Clear hiz to 1
-            m_hizbuffer[m_swapindex ^ 1][y * m_blockswidth + x] = 1;
-
             __m256i* ptr = (__m256i*)(m_depthbuffer[m_swapindex ^ 1] + ((y * m_blockswidth) + x) * 64);
             
-            __m256i d0 = _mm256_load_si256(ptr);
-            __m256i d1 = _mm256_load_si256(ptr + 1);
-            __m256i d2 = _mm256_load_si256(ptr + 2);
-            __m256i d3 = _mm256_load_si256(ptr + 3);
+            __m256i d0 = _mm256_setzero_si256();
+            __m256i d1 = _mm256_setzero_si256();
+            __m256i d2 = _mm256_setzero_si256();
+            __m256i d3 = _mm256_setzero_si256();
+
+            if (m_hizbuffer[m_swapindex ^ 1][y * m_blockswidth + x] != 1)
+            {
+                d0 = _mm256_load_si256(ptr);
+                d1 = _mm256_load_si256(ptr + 1);
+                d2 = _mm256_load_si256(ptr + 2);
+                d3 = _mm256_load_si256(ptr + 3);
+            };
 
             _mm256_store_si256((__m256i*)outputptr, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(d0)));
             (char*&)outputptr += pitch;
@@ -282,12 +327,15 @@ void blit_clear(int* colorbuffer, int pitch)
             (char*&)outputptr += pitch;
             _mm256_store_si256((__m256i*)outputptr, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(d3, 1)));
             (char*&)outputptr += pitch;
+            
+            // Clear hiz to 1
+            m_hizbuffer[m_swapindex ^ 1][y * m_blockswidth + x] = 1;
         }
     }
 };
 
 // Main Functions
-void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, float* matrix)
+void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, float* matrix)
 {
     int packedindices[m_transform_batch_size * 3] = {};
     int lookupindices[m_transform_batch_size * 3] = {};
@@ -295,7 +343,7 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
     
     while (m_rasterstate)
     {
-        while (m_rasterstate && (m_rasterstate == 1) && (m_tilecount[0] >= 0))
+        while (m_rasterstate && (m_rasterstate == 1))
         {
             int* indexbuffer = index_buffer;
             int cachedtransformindex = InterlockedAdd((volatile long*)&m_transformindex, m_transform_batch_size) - m_transform_batch_size;
@@ -411,6 +459,8 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                 const __m256i screenminy = _mm256_set1_epi32(-m_height << 3);
                 const __m256i screenmaxy = _mm256_set1_epi32(m_height << 3);
 
+                int cachedreaderindex = m_geometrybuffer.m_readerindex;
+
                 // Rasterize triangles
                 for (int k = 0; k < batchsize; k += 8)
                 {
@@ -466,7 +516,7 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     __m256i iy2 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(y2, invz2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 
                     // Compute depth plane
-
+                    /*
                     __m256i planex = _mm256_and_si256(alignblock, ix0);
                     __m256i planey = _mm256_and_si256(alignblock, iy0);
 
@@ -494,11 +544,12 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                     
                     __m128 depthplane[8];
                     transpose256(planedx, planedy, planez, _mm256_castsi256_ps(planecoord), depthplane);
+                    */
 
-                    //__m128i vertex0[8], vertex1[8], vertex2[8];
-                    //transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
-                    //transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
-                    //transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
+                    __m128i vertex0[8], vertex1[8], vertex2[8];
+                    transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
+                    transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
+                    transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
 
                     //Get bounding box of vertices
                     __m256i iminx = _mm256_min_epi32(ix0, _mm256_min_epi32(ix1, ix2));
@@ -538,84 +589,10 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
                         continue;
                     }
 
-                    // Align to 8x8 block, add offset to start in middle of 8x8 block
-                    iminx = _mm256_add_epi32(_mm256_and_epi32(alignblock, iminx), offsetblock);
-                    iminy = _mm256_add_epi32(_mm256_and_epi32(alignblock, iminy), offsetblock);
-
-                    int32_t xstart[8], ystart[8], xstop[8], ystop[8];
-                    _mm256_storeu_epi32(xstart, iminx);
-                    _mm256_storeu_epi32(ystart, iminy);
-                    _mm256_storeu_epi32(xstop, imaxx);
-                    _mm256_storeu_epi32(ystop, imaxy);
-
-                    __m256i blockx0 = _mm256_slli_epi32(iedgex0, 3);
-                    __m256i blockx1 = _mm256_slli_epi32(iedgex1, 3);
-                    __m256i blockx2 = _mm256_slli_epi32(iedgex2, 3);
-
-                    __m256i blocky0 = _mm256_slli_epi32(iedgey0, 3);
-                    __m256i blocky1 = _mm256_slli_epi32(iedgey1, 3);
-                    __m256i blocky2 = _mm256_slli_epi32(iedgey2, 3);
-
-
-                    // Store transposed step values
-                    __m128i blockstepx[8], blockstepy[8];
-                    transpose256i(blockx0, blockx1, blockx2, _mm256_setzero_si256(), blockstepx);
-                    transpose256i(blocky0, blocky1, blocky2, _mm256_setzero_si256(), blockstepy);
-
-
-                    // Normalize edge equations
-                    __m256i iedgel0 = _mm256_add_epi32(_mm256_abs_epi32(iedgex0), _mm256_abs_epi32(iedgey0));
-                    __m256i iedgel1 = _mm256_add_epi32(_mm256_abs_epi32(iedgex1), _mm256_abs_epi32(iedgey1));
-                    __m256i iedgel2 = _mm256_add_epi32(_mm256_abs_epi32(iedgex2), _mm256_abs_epi32(iedgey2));
-
-                    __m256 edgel0 = _mm256_cvtepi32_ps(iedgel0);
-                    __m256 edgel1 = _mm256_cvtepi32_ps(iedgel1);
-                    __m256 edgel2 = _mm256_cvtepi32_ps(iedgel2);
-
-                    __m256 edgenorm0 = _mm256_mul_ps(edgel0, _mm256_set1_ps(0.125f));
-                    __m256 edgenorm1 = _mm256_mul_ps(edgel1, _mm256_set1_ps(0.125f));
-                    __m256 edgenorm2 = _mm256_mul_ps(edgel2, _mm256_set1_ps(0.125f));
-
-                    __m128 edgeinv[8];
-                    transpose256(edgenorm0, edgenorm1, edgenorm2, _mm256_set1_ps(1.0f), edgeinv);
-
-
-                    // Calculate slope for lookup; use x when abs(x) <= 0.5 and y if not.
-                    // Test result is stored in the highest bit to trigger mask transpose.
-                    __m256i slopei0 = iedgex0;
-                    __m256i slopei1 = iedgex1;
-                    __m256i slopei2 = iedgex2;
-
-
-                    slopei0 = _mm256_abs_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_cvtepi32_ps(slopei0), edgel0), _mm256_set1_ps(32.0f))));
-                    slopei1 = _mm256_abs_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_cvtepi32_ps(slopei1), edgel1), _mm256_set1_ps(32.0f))));
-                    slopei2 = _mm256_abs_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_cvtepi32_ps(slopei2), edgel2), _mm256_set1_ps(32.0f))));
-
-                    // Store transposed values for lookup
-                    __m128i edgeslope[8];
-                    transpose256i(slopei0, slopei1, slopei2, _mm256_setzero_si256(), edgeslope);
-
-
-                    __m256i ioffsetx0 = _mm256_sub_epi32(iminx, ix0);
-                    __m256i ioffsetx1 = _mm256_sub_epi32(iminx, ix1);
-                    __m256i ioffsetx2 = _mm256_sub_epi32(iminx, ix2);
-
-                    __m256i ioffsety0 = _mm256_sub_epi32(iminy, iy0);
-                    __m256i ioffsety1 = _mm256_sub_epi32(iminy, iy1);
-                    __m256i ioffsety2 = _mm256_sub_epi32(iminy, iy2);
-
-                    // Calculate offset from minimum x and y tiles
-                    __m256i ioffset0 = offsetmad256(ioffsetx0, iedgex0, ioffsety0, iedgey0);
-                    __m256i ioffset1 = offsetmad256(ioffsetx1, iedgex1, ioffsety1, iedgey1);
-                    __m256i ioffset2 = offsetmad256(ioffsetx2, iedgex2, ioffsety2, iedgey2);
-
-                    __m128i edgeoffset[8];
-                    transpose256i(ioffset0, ioffset1, ioffset2, _mm256_setzero_si256(), edgeoffset);
-
-
                     // Loop through only valid primitives
                     uint32_t validmask = _mm256_movemask_ps(_mm256_castsi256_ps(validprimitive));
-                    uint64_t* masktable = m_coveragetable;
+
+                    __m128i* triangleoutput = m_geometrybuffer.m_trianglebuffer;
 
                     unsigned long index;
                     while (_BitScanForward(&index, validmask))
@@ -624,313 +601,37 @@ void raster_main(int* index_buffer, float* vertex_buffer, int triangle_count, fl
 
                         uint32_t indextransposed = ((index << 1) & 7) | (index >> 2);
 
-                        // Offset and edge values
-                        __m128i slope = edgeslope[indextransposed];
-                        __m128i stepx = blockstepx[indextransposed];
-                        __m128i stepy = blockstepy[indextransposed];
-                        __m128i blockrow = edgeoffset[indextransposed];
+                        uint32_t writeindex = m_geometrybuffer.m_writerindex;
 
-
-                        __m128 blockinv = edgeinv[indextransposed]; // Edge vector length
-
-                        // Convert from 20:4 to 20:0
-                        int _minx = (xstart[index] >> 7) + (m_blockswidth >> 1);
-                        int _miny = (ystart[index] >> 7) + (m_blocksheight >> 1);
-                        int _maxx = ((xstop[index] + 0x7f) >> 7) + (m_blockswidth >> 1);
-                        int _maxy = ((ystop[index] + 0x7f) >> 7) + (m_blocksheight >> 1);
-
-                        // Store control masks
-                        __m128i xsign = _mm_cmplt_epi32(_mm_setzero_si128(), stepx);
-                        __m128i ysign = _mm_cmplt_epi32(_mm_setzero_si128(), stepy);
-
-                        slope = _mm_slli_epi32(slope, 5); // Shift slope to make space for offset
-
-                        // Trivial test setup
-                        __m128i trivialedge = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
-                        trivialedge = _mm_srai_epi32(trivialedge, 1);
-
-                        // Calculate tile top-left coordinate
-                        int _x = ((_minx + (m_width >> 1)) >> 3);
-                        int _y = ((_miny + (m_height >> 1)) >> 3);
-
-                        int coordrow = (_y << 16) + _x;
+                        // Wait while list is full
+                        while ((writeindex + 1) == cachedreaderindex)
+                        {
+                            cachedreaderindex = m_geometrybuffer.m_readerindex;
+                            //_mm_pause();
+                        }
 
                         // Store triangle verticies
-                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3].alias, vertex0[indextransposed]);
-                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 1].alias, vertex1[indextransposed]);
-                        //_mm_store_si128(&m_triangleoutput[m_trianglecount * 3 + 2].alias, vertex2[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 3], vertex0[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 3 + 1], vertex1[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 3 + 2], vertex2[indextransposed]);
 
-                        // Store depth plane
-                        _mm_store_ps((float*)&m_triangleoutput[m_trianglecount], depthplane[indextransposed]);
-
-                        bool validtri = false; // Count how many tiles are valid
-                        int stepdir = 1;
-                        int xrow = _minx;
-
-                        for (int y = _miny; y < _maxy; y++)
-                        {
-                            int x = xrow;
-                            __m128i block = blockrow;
-                            int convexcount = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
-                            int prevconvex = convexcount;
-
-                            // First try to fill in missed blocks by back stepping
-                            while ((x < _maxx) && (x >= _minx) && convexcount < 2)
-                            {
-                                int coord = (y << 16) + x;
-
-                                int outputind = ((x ^ y) >> 3) & 0x1;
-                                int* tilecount = m_tilecount + outputind;
-                                rastertile* outputptr = m_tileoutput[outputind];
-
-                                const __m128i maxoff = _mm_set1_epi32(31);
-                                __m128i output = _mm_set_epi32(m_trianglecount, coord, ~0, ~0);
-
-                                if (convexcount)
-                                {
-                                    __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
-
-                                    if (!_mm_testz_si128(trivialacc, trivialacc))
-                                    {
-                                        // Swap x and y sign based on component
-                                        __m128i offsign = _mm_cmplt_epi32(block, _mm_setzero_si128());
-                                        __m128 blockf = _mm_div_ps(_mm_cvtepi32_ps(block), blockinv);
-                                        __m256i xflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(xsign, offsign));
-                                        __m256i yflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(ysign, offsign));
-
-                                        // Fit mask bits based on sign
-                                        __m256i sflip = _mm256_cvtepi32_epi64(offsign);
-
-                                        __m128i lookup = _mm_min_epi32(_mm_abs_epi32(_mm_cvttps_epi32(blockf)), maxoff);
-                                        lookup = _mm_or_epi32(slope, lookup);
-
-                                        __m256i mask = _mm256_i32gather_epi64((int64_t*)masktable, lookup, 8);
-
-                                        // Flip on the x axis based on if the x sign is positive
-                                        const __m256i nibblemask = _mm256_set1_epi8(0x0F);
-                                        const __m256i swapnibble = _mm256_setr_epi64x(0x0e060a020c040800, 0x0f070b030d050901, 0x0e060a020c040800, 0x0f070b030d050901);
-                                        __m256i lowernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(mask, nibblemask));
-                                        __m256i uppernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(_mm256_srli_epi16(mask, 4), nibblemask));
-                                        __m256i bitswap = _mm256_or_si256(uppernibble, _mm256_slli_epi16(lowernibble, 4));
-                                        mask = _mm256_blendv_epi8(bitswap, mask, yflip); // Swap x sign based on component
-
-
-                                        // Flip on the y axis based on if the y sign is positive
-                                        const __m256i swapbyte = _mm256_setr_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f);
-                                        mask = _mm256_blendv_epi8(mask, _mm256_shuffle_epi8(mask, swapbyte), xflip);  // Swap y sign based on component
-
-                                        // Bitwise not mask if the offset is negative
-                                        mask = _mm256_xor_si256(mask, sflip);
-
-                                        __m128i mask0 = _mm256_castsi256_si128(mask);
-                                        __m128i mask2 = _mm256_extractf128_si256(mask, 1);
-                                        mask2 = _mm_and_si128(_mm_srli_si128(mask0, 8), mask2);
-                                        mask2 = _mm_and_si128(mask2, mask0);
-
-                                        output = _mm_blend_epi32(output, mask2, 0x03);
-                                    }
-
-                                    _mm_store_si128(&outputptr[*tilecount].alias, output);
-
-                                    // Only increase count when coverage mask is not empty
-                                    __m128i emptymask = _mm_blend_epi32(_mm_setzero_si128(), output, 0x03);
-                                    bool valid = !_mm_testz_si128(emptymask, emptymask);
-
-                                    *tilecount += valid;
-                                    validtri |= valid;
-                                }
-
-                                block = _mm_sub_epi32(block, stepx);
-                                x -= stepdir;
-
-                                int newconvex = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
-                                bool covexchange = prevconvex != newconvex;
-                                convexcount += covexchange;
-                                prevconvex = newconvex;
-                            }
-
-                            // Reset to block row
-
-                            x = xrow + stepdir;
-                            block = _mm_add_epi32(blockrow, stepx);
-                            convexcount = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
-                            prevconvex = convexcount;
-
-                            while ((x < _maxx) && (x >= _minx) && convexcount < 2)
-                            {
-                                int coord = (y << 16) + x;
-
-                                int outputind = ((x ^ y) >> 3) & 0x1;
-                                int* tilecount = m_tilecount + outputind;
-                                rastertile* outputptr = m_tileoutput[outputind];
-
-                                const __m128i maxoff = _mm_set1_epi32(31);
-                                __m128i output = _mm_set_epi32(m_trianglecount, coord, ~0, ~0);
-
-                                if (convexcount)
-                                {
-                                    __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
-
-                                    if (!_mm_testz_si128(trivialacc, trivialacc))
-                                    {
-                                        // Swap x and y sign based on component
-                                        __m128i offsign = _mm_cmplt_epi32(block, _mm_setzero_si128());
-                                        __m128 blockf = _mm_div_ps(_mm_cvtepi32_ps(block), blockinv);
-                                        __m256i xflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(xsign, offsign));
-                                        __m256i yflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(ysign, offsign));
-
-                                        // Fit mask bits based on sign
-                                        __m256i sflip = _mm256_cvtepi32_epi64(offsign);
-
-                                        __m128i lookup = _mm_min_epi32(_mm_abs_epi32(_mm_cvttps_epi32(blockf)), maxoff);
-                                        lookup = _mm_or_epi32(slope, lookup);
-
-                                        __m256i mask = _mm256_i32gather_epi64((int64_t*)masktable, lookup, 8);
-
-                                        // Flip on the x axis based on if the x sign is positive
-                                        const __m256i nibblemask = _mm256_set1_epi8(0x0F);
-                                        const __m256i swapnibble = _mm256_setr_epi64x(0x0e060a020c040800, 0x0f070b030d050901, 0x0e060a020c040800, 0x0f070b030d050901);
-                                        __m256i lowernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(mask, nibblemask));
-                                        __m256i uppernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(_mm256_srli_epi16(mask, 4), nibblemask));
-                                        __m256i bitswap = _mm256_or_si256(uppernibble, _mm256_slli_epi16(lowernibble, 4));
-                                        mask = _mm256_blendv_epi8(bitswap, mask, yflip); // Swap x sign based on component
-
-
-                                        // Flip on the y axis based on if the y sign is positive
-                                        const __m256i swapbyte = _mm256_setr_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f);
-                                        mask = _mm256_blendv_epi8(mask, _mm256_shuffle_epi8(mask, swapbyte), xflip);  // Swap y sign based on component
-
-                                        // Bitwise not mask if the offset is negative
-                                        mask = _mm256_xor_si256(mask, sflip);
-
-                                        __m128i mask0 = _mm256_castsi256_si128(mask);
-                                        __m128i mask2 = _mm256_extractf128_si256(mask, 1);
-                                        mask2 = _mm_and_si128(_mm_srli_si128(mask0, 8), mask2);
-                                        mask2 = _mm_and_si128(mask2, mask0);
-
-                                        output = _mm_blend_epi32(output, mask2, 0x03);
-                                    }
-
-                                    _mm_store_si128(&outputptr[*tilecount].alias, output);
-
-                                    // Only increase count when coverage mask is not empty
-                                    __m128i emptymask = _mm_blend_epi32(_mm_setzero_si128(), output, 0x03);
-                                    bool valid = !_mm_testz_si128(emptymask, emptymask);
-
-                                    *tilecount += valid;
-                                    validtri |= valid;
-                                }
-
-                                xrow = x;
-                                blockrow = block;
-                                block = _mm_add_epi32(block, stepx);
-                                x += stepdir;
-
-                                int newconvex = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
-                                bool covexchange = prevconvex != newconvex;
-                                convexcount += covexchange;
-                                prevconvex = newconvex;
-                            }
-
-                            stepdir = -stepdir;
-                            stepx = _mm_sub_epi32(_mm_setzero_si128(), stepx);
-                            blockrow = _mm_add_epi32(blockrow, stepy);
-                        }
-                            /*
-                            for (int x = _minx; x < _maxx; x += m_blocksize)
-                            {
-                                int outputind = ((x ^ y) >> 3) & 0x1;
-                                int* tilecount = m_tilecount + outputind;
-                                rastertile* outputptr = m_tileoutput[outputind];
-
-                                const __m128i maxoff = _mm_set1_epi32(31);
-
-                                __m128i output = _mm_set_epi32(m_trianglecount, coord, ~0, ~0);
-
-                                __m128i trivialrej = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge));
-                                __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
-
-                                if (_mm_testz_si128(trivialrej, trivialrej))
-                                {
-                                    
-                                    if (!_mm_testz_si128(trivialacc, trivialacc))
-                                    {
-                                        // Swap x and y sign based on component
-                                        __m128i offsign = _mm_cmplt_epi32(block, _mm_setzero_si128());
-                                        __m128 blockf = _mm_div_ps(_mm_cvtepi32_ps(block), blockinv);
-                                        __m256i xflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(xsign, offsign));
-                                        __m256i yflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(ysign, offsign));
-
-                                        // Fit mask bits based on sign
-                                        __m256i sflip = _mm256_cvtepi32_epi64(offsign);
-
-                                        __m128i lookup = _mm_min_epi32(_mm_abs_epi32(_mm_cvttps_epi32(blockf)), maxoff);
-                                        lookup = _mm_or_epi32(slope, lookup);
-
-                                        __m256i mask = _mm256_i32gather_epi64((int64_t*)masktable, lookup, 8);
-
-                                        // Flip on the x axis based on if the x sign is positive
-                                        const __m256i nibblemask = _mm256_set1_epi8(0x0F);
-                                        const __m256i swapnibble = _mm256_setr_epi64x(0x0e060a020c040800, 0x0f070b030d050901, 0x0e060a020c040800, 0x0f070b030d050901);
-                                        __m256i lowernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(mask, nibblemask));
-                                        __m256i uppernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(_mm256_srli_epi16(mask, 4), nibblemask));
-                                        __m256i bitswap = _mm256_or_si256(uppernibble, _mm256_slli_epi16(lowernibble, 4));
-                                        mask = _mm256_blendv_epi8(bitswap, mask, yflip); // Swap x sign based on component
-
-
-                                        // Flip on the y axis based on if the y sign is positive
-                                        const __m256i swapbyte = _mm256_setr_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f);
-                                        mask = _mm256_blendv_epi8(mask, _mm256_shuffle_epi8(mask, swapbyte), xflip);  // Swap y sign based on component
-
-                                        // Bitwise not mask if the offset is negative
-                                        mask = _mm256_xor_si256(mask, sflip);
-
-                                        __m128i mask0 = _mm256_castsi256_si128(mask);
-                                        __m128i mask2 = _mm256_extractf128_si256(mask, 1);
-                                        mask2 = _mm_and_si128(_mm_srli_si128(mask0, 8), mask2);
-                                        mask2 = _mm_and_si128(mask2, mask0);
-
-                                        output = _mm_blend_epi32(output, mask2, 0x03);
-                                    }
-
-                                    _mm_store_si128(&outputptr[*tilecount].alias, output);
-
-                                    // Only increase count when coverage mask is not empty
-                                    __m128i emptymask = _mm_blend_epi32(_mm_setzero_si128(), output, 0x03);
-                                    bool valid = !_mm_testz_si128(emptymask, emptymask);
-
-                                    *tilecount += valid;
-                                    validtri |= valid;
-                                }
-
-                                block = _mm_add_epi32(block, stepx);
-                                coord++;
-                            }
-
-                            blockrow = _mm_add_epi32(blockrow, stepy);
-                            coordrow += (1 << 16);
-                        }*/
-
-                        m_trianglecount += validtri; // Increment only if there is a valid tile
+                        m_geometrybuffer.m_writerindex = (writeindex + 1) & 4095;
                     }
                 } 
-                
-
             }
-
-            m_transformindex = 0;
-            m_tilecount[0] = m_tilecount[0] ^ 0x80000000;
-            m_tilecount[1] = m_tilecount[1] ^ 0x80000000;
+            
+            InterlockedCompareExchange(&m_rasterstate, 2, 1);
+            _mm_pause();
         }
     }
 
     return;
 };
 
-void merge_main(int threadindex)
+void raster_main(int threadindex)
 {
     std::cout << "Merge thread " << threadindex << " running on thread: " << GetCurrentProcessorNumber() << "\n";
-
+    /*
     while (m_rasterstate)
     {
         int processedtiles = 0;
@@ -1047,6 +748,320 @@ void merge_main(int threadindex)
 
         // Pause while doing nothing
         _mm_pause();
+    }*/
+
+    uint64_t* masktable = m_coveragetable;
+
+    while (m_rasterstate)
+    {
+        uint32_t readindex = m_geometrybuffer.m_readerindex;
+        uint32_t cachedwriteindex = m_geometrybuffer.m_writerindex;
+        uint32_t cachedrasterstate = m_rasterstate;
+        
+        // Wait while list is empty
+        while (readindex == cachedwriteindex && cachedrasterstate == 1)
+        {
+            cachedwriteindex = m_geometrybuffer.m_writerindex;
+            cachedrasterstate = m_rasterstate;
+            //_mm_pause();
+        }
+
+        // Setup and raster triangle
+        while (readindex != cachedwriteindex)
+        {
+            __m128i tx = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3];
+            __m128i ty = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3 + 1];
+            __m128i tz = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3 + 2];
+            __m128i tw = _mm_setzero_si128();
+
+            __m128i min = _mm_min_epi32(tx, _mm_min_epi32(ty, tz));
+            __m128i max = _mm_max_epi32(tx, _mm_max_epi32(ty, tz));
+
+            int minx = _mm_cvtsi128_si32(min);
+            int maxx = _mm_cvtsi128_si32(max);
+            int miny = _mm_extract_epi32(min, 1);
+            int maxy = _mm_extract_epi32(max, 1);
+
+            __m128i offsetx = _mm_set1_epi32((minx & (-m_blocksize << 4)) + (m_blocksize << 3));
+            __m128i offsety = _mm_set1_epi32((miny & (-m_blocksize << 4)) + (m_blocksize << 3));
+
+            transpose128i(tx, ty, tz, tw);
+
+            offsetx = _mm_sub_epi32(offsetx, tx);
+            offsety = _mm_sub_epi32(offsety, ty);
+
+            __m128i stepx = _mm_sub_epi32(ty, _mm_shuffle_epi32(ty, 0xc9));
+            __m128i stepy = _mm_sub_epi32(_mm_shuffle_epi32(tx, 0xc9), tx);
+
+            __m128i blockrow = offsetmad128(offsetx, stepx, offsety, stepy);
+
+            __m128i edgel = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
+            __m128  blockinv = _mm_mul_ps(_mm_cvtepi32_ps(edgel), _mm_set1_ps(0.125f));
+            blockinv = _mm_insert_ps(blockinv, _mm_set1_ps(1.0f), 0x30);
+            stepx = _mm_slli_epi32(stepx, 3);
+            stepy = _mm_slli_epi32(stepy, 3);
+
+            __m128i slope = stepx;
+            slope = _mm_abs_epi32(_mm_cvttps_epi32(_mm_mul_ps(_mm_div_ps(_mm_cvtepi32_ps(slope), blockinv), _mm_set1_ps(0.5f))));
+            slope = _mm_slli_epi32(slope, 5); // Shift slope to make space for offset
+            
+            // Convert from 20:4 to 20:0
+            minx = (minx >> 7) + (m_blockswidth >> 1);
+            miny = (miny >> 7) + (m_blocksheight >> 1);
+            maxx = ((maxx + 0x7f) >> 7) + (m_blockswidth >> 1);
+            maxy = ((maxy + 0x7f) >> 7) + (m_blocksheight >> 1);
+
+            // Store control masks
+            __m128i xsign = _mm_cmplt_epi32(_mm_setzero_si128(), stepx);
+            __m128i ysign = _mm_cmplt_epi32(_mm_setzero_si128(), stepy);
+            
+            // Trivial test setup
+            __m128i trivialedge = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
+            trivialedge = _mm_srai_epi32(trivialedge, 1);
+
+
+            int stepdir = 1;
+            int xrow = minx;
+
+            // Perform zig-zag transversal, starting from bounding box minimum
+            for (int y = miny; y < maxy; y++)
+            {
+                int x = xrow;
+                __m128i block = blockrow;
+                int convexcount = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
+                int prevconvex = convexcount;
+
+                // First try to fill in missed blocks by back stepping
+                while ((x < maxx) && (x >= minx) && convexcount < 2)
+                {
+                    if (convexcount)
+                    {
+                        uint16_t hiz = m_hizbuffer[m_swapindex][y * m_blockswidth + x];
+                        __m256i* ptr = (__m256i*)(m_depthbuffer[m_swapindex] + (x + (y * m_blockswidth)) * 64);
+
+                        const __m128i maxoff = _mm_set1_epi32(31);
+                        __m128i blockmask = _mm_set_epi32(~0, ~0, ~0, ~0);
+                        __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
+
+                        if (!_mm_testz_si128(trivialacc, trivialacc))
+                        {
+                            // Swap x and y sign based on component
+                            __m128i offsign = _mm_cmplt_epi32(block, _mm_setzero_si128());
+                            __m128 blockf = _mm_div_ps(_mm_cvtepi32_ps(block), blockinv);
+                            __m256i xflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(xsign, offsign));
+                            __m256i yflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(ysign, offsign));
+
+                            // Fit mask bits based on sign
+                            __m256i sflip = _mm256_cvtepi32_epi64(offsign);
+
+                            __m128i lookup = _mm_min_epi32(_mm_abs_epi32(_mm_cvttps_epi32(blockf)), maxoff);
+                            lookup = _mm_or_epi32(slope, lookup);
+
+                            __m256i mask = _mm256_i32gather_epi64((int64_t*)masktable, lookup, 8);
+
+                            // Flip on the x axis based on if the x sign is positive
+                            const __m256i nibblemask = _mm256_set1_epi8(0x0F);
+                            const __m256i swapnibble = _mm256_setr_epi64x(0x0e060a020c040800, 0x0f070b030d050901, 0x0e060a020c040800, 0x0f070b030d050901);
+                            __m256i lowernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(mask, nibblemask));
+                            __m256i uppernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(_mm256_srli_epi16(mask, 4), nibblemask));
+                            __m256i bitswap = _mm256_or_si256(uppernibble, _mm256_slli_epi16(lowernibble, 4));
+                            mask = _mm256_blendv_epi8(bitswap, mask, yflip); // Swap x sign based on component
+
+
+                            // Flip on the y axis based on if the y sign is positive
+                            const __m256i swapbyte = _mm256_setr_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f);
+                            mask = _mm256_blendv_epi8(mask, _mm256_shuffle_epi8(mask, swapbyte), xflip);  // Swap y sign based on component
+
+                            // Bitwise not mask if the offset is negative
+                            mask = _mm256_xor_si256(mask, sflip);
+
+                            __m128i mask0 = _mm256_castsi256_si128(mask);
+                            __m128i mask2 = _mm256_extractf128_si256(mask, 1);
+                            mask2 = _mm_and_si128(_mm_srli_si128(mask0, 8), mask2);
+                            mask2 = _mm_and_si128(mask2, mask0);
+
+                            blockmask = _mm_blend_epi32(_mm_set1_epi32(-1), mask2, 0x03);
+                        }
+
+                        // Pack depth
+                        __m256i d0 = _mm256_cmpeq_epi16(_mm256_setzero_si256(), _mm256_setzero_si256());
+
+                        // Interpolate remaining values in packed space
+                        __m256i d2 = d0;
+                        __m256i d1 = d0;
+                        __m256i d3 = d0;
+
+                        if (!_mm_test_all_ones(blockmask))
+                        {
+                            __m128i A = blockmask;
+                            __m128i B = _mm_slli_epi64(A, 4);
+                            __m256i C = _mm256_inserti128_si256(_mm256_castsi128_si256(A), B, 1);
+                            __m256i rowmask = _mm256_unpacklo_epi8(C, C);
+
+                            d0 = _mm256_blendv_epi8(_mm256_setzero_si256(), d0, rowmask);
+                            d1 = _mm256_blendv_epi8(_mm256_setzero_si256(), d1, _mm256_slli_epi16(rowmask, 1));
+                            d2 = _mm256_blendv_epi8(_mm256_setzero_si256(), d2, _mm256_slli_epi16(rowmask, 2));
+                            d3 = _mm256_blendv_epi8(_mm256_setzero_si256(), d3, _mm256_slli_epi16(rowmask, 3));
+                        }
+
+                        
+                        if (hiz != 1)
+                        {
+                            // Merge depth values
+                            d0 = _mm256_max_epu16(_mm256_load_si256(ptr + 0), d0);
+                            d1 = _mm256_max_epu16(_mm256_load_si256(ptr + 1), d1);
+                            d2 = _mm256_max_epu16(_mm256_load_si256(ptr + 2), d2);
+                            d3 = _mm256_max_epu16(_mm256_load_si256(ptr + 3), d3);
+                        }
+                        
+
+
+                        _mm256_store_si256(ptr + 0, d0);
+                        _mm256_store_si256(ptr + 1, d1);
+                        _mm256_store_si256(ptr + 2, d2);
+                        _mm256_store_si256(ptr + 3, d3);
+
+                        // Update HiZ
+                        __m256i newMinZ = _mm256_min_epu16(_mm256_min_epu16(d0, d1), _mm256_min_epu16(d2, d3));
+                        __m128i newMinZ16 = _mm_minpos_epu16(_mm_min_epu16(_mm256_castsi256_si128(newMinZ), _mm256_extracti128_si256(newMinZ, 1)));
+                        m_hizbuffer[m_swapindex][y * m_blockswidth + x] = uint16_t(uint32_t(_mm_cvtsi128_si32(newMinZ16)));
+                    }
+
+                    block = _mm_sub_epi32(block, stepx);
+                    x -= stepdir;
+
+                    int newconvex = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
+                    bool covexchange = prevconvex != newconvex;
+                    convexcount += covexchange;
+                    prevconvex = newconvex;
+                }
+
+                // Reset to block row
+                x = xrow + stepdir;
+                block = _mm_add_epi32(blockrow, stepx);
+                convexcount = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
+                prevconvex = convexcount;
+
+                // Fill in blocks by stepping forward
+                while ((x < maxx) && (x >= minx) && convexcount < 2)
+                {
+                    if (convexcount)
+                    {
+                        uint16_t hiz = m_hizbuffer[m_swapindex][y * m_blockswidth + x];
+                        __m256i* ptr = (__m256i*)(m_depthbuffer[m_swapindex] + (x + (y * m_blockswidth)) * 64);
+
+                        const __m128i maxoff = _mm_set1_epi32(31);
+                        __m128i blockmask = _mm_set_epi32(~0, ~0, ~0, ~0);
+                        __m128i trivialacc = _mm_cmplt_epi32(_mm_setzero_si128(), _mm_add_epi32(block, trivialedge));
+
+                        if (!_mm_testz_si128(trivialacc, trivialacc))
+                        {
+                            // Swap x and y sign based on component
+                            __m128i offsign = _mm_cmplt_epi32(block, _mm_setzero_si128());
+                            __m128 blockf = _mm_div_ps(_mm_cvtepi32_ps(block), blockinv);
+                            __m256i xflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(xsign, offsign));
+                            __m256i yflip = _mm256_cvtepi32_epi64(_mm_xor_epi32(ysign, offsign));
+
+                            // Fit mask bits based on sign
+                            __m256i sflip = _mm256_cvtepi32_epi64(offsign);
+
+                            __m128i lookup = _mm_min_epi32(_mm_abs_epi32(_mm_cvttps_epi32(blockf)), maxoff);
+                            lookup = _mm_or_epi32(slope, lookup);
+
+                            __m256i mask = _mm256_i32gather_epi64((int64_t*)masktable, lookup, 8);
+
+                            // Flip on the x axis based on if the x sign is positive
+                            const __m256i nibblemask = _mm256_set1_epi8(0x0F);
+                            const __m256i swapnibble = _mm256_setr_epi64x(0x0e060a020c040800, 0x0f070b030d050901, 0x0e060a020c040800, 0x0f070b030d050901);
+                            __m256i lowernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(mask, nibblemask));
+                            __m256i uppernibble = _mm256_shuffle_epi8(swapnibble, _mm256_and_si256(_mm256_srli_epi16(mask, 4), nibblemask));
+                            __m256i bitswap = _mm256_or_si256(uppernibble, _mm256_slli_epi16(lowernibble, 4));
+                            mask = _mm256_blendv_epi8(bitswap, mask, yflip); // Swap x sign based on component
+
+
+                            // Flip on the y axis based on if the y sign is positive
+                            const __m256i swapbyte = _mm256_setr_epi64x(0x0001020304050607, 0x08090a0b0c0d0e0f, 0x0001020304050607, 0x08090a0b0c0d0e0f);
+                            mask = _mm256_blendv_epi8(mask, _mm256_shuffle_epi8(mask, swapbyte), xflip);  // Swap y sign based on component
+
+                            // Bitwise not mask if the offset is negative
+                            mask = _mm256_xor_si256(mask, sflip);
+
+                            __m128i mask0 = _mm256_castsi256_si128(mask);
+                            __m128i mask2 = _mm256_extractf128_si256(mask, 1);
+                            mask2 = _mm_and_si128(_mm_srli_si128(mask0, 8), mask2);
+                            mask2 = _mm_and_si128(mask2, mask0);
+
+                            blockmask = _mm_blend_epi32(_mm_set1_epi32(-1), mask2, 0x03);
+                        }
+
+                        // Pack depth
+                        __m256i d0 = _mm256_cmpeq_epi16(_mm256_setzero_si256(), _mm256_setzero_si256());
+
+                        // Interpolate remaining values in packed space
+                        __m256i d2 = d0;
+                        __m256i d1 = d0;
+                        __m256i d3 = d0;
+                        
+                        if (!_mm_test_all_ones(blockmask))
+                        {
+                            __m128i A = blockmask;
+                            __m128i B = _mm_slli_epi64(A, 4);
+                            __m256i C = _mm256_inserti128_si256(_mm256_castsi128_si256(A), B, 1);
+                            __m256i rowmask = _mm256_unpacklo_epi8(C, C);
+
+                            d0 = _mm256_blendv_epi8(_mm256_setzero_si256(), d0, rowmask);
+                            d1 = _mm256_blendv_epi8(_mm256_setzero_si256(), d1, _mm256_slli_epi16(rowmask, 1));
+                            d2 = _mm256_blendv_epi8(_mm256_setzero_si256(), d2, _mm256_slli_epi16(rowmask, 2));
+                            d3 = _mm256_blendv_epi8(_mm256_setzero_si256(), d3, _mm256_slli_epi16(rowmask, 3));
+                        }
+
+                        if (hiz != 1)
+                        {
+                            // Merge depth values
+                            d0 = _mm256_max_epu16(_mm256_load_si256(ptr + 0), d0);
+                            d1 = _mm256_max_epu16(_mm256_load_si256(ptr + 1), d1);
+                            d2 = _mm256_max_epu16(_mm256_load_si256(ptr + 2), d2);
+                            d3 = _mm256_max_epu16(_mm256_load_si256(ptr + 3), d3);
+                        }
+
+                        // Store new depth values
+                        _mm256_store_si256(ptr + 0, d0);
+                        _mm256_store_si256(ptr + 1, d1);
+                        _mm256_store_si256(ptr + 2, d2);
+                        _mm256_store_si256(ptr + 3, d3);
+
+                        // Update HiZ
+                        __m256i newMinZ = _mm256_min_epu16(_mm256_min_epu16(d0, d1), _mm256_min_epu16(d2, d3));
+                        __m128i newMinZ16 = _mm_minpos_epu16(_mm_min_epu16(_mm256_castsi256_si128(newMinZ), _mm256_extracti128_si256(newMinZ, 1)));
+                        m_hizbuffer[m_swapindex][y * m_blockswidth + x] = uint16_t(uint32_t(_mm_cvtsi128_si32(newMinZ16)));
+                    }
+
+                    xrow = x;
+                    blockrow = block;
+                    block = _mm_add_epi32(block, stepx);
+                    x += stepdir;
+
+                    int newconvex = _mm_testc_si128(_mm_setzero_si128(), _mm_cmplt_epi32(_mm_setzero_si128(), _mm_sub_epi32(block, trivialedge)));
+                    bool covexchange = prevconvex != newconvex;
+                    convexcount += covexchange;
+                    prevconvex = newconvex;
+                }
+
+                // Step down and swap directions
+                stepdir = -stepdir;
+                stepx = _mm_sub_epi32(_mm_setzero_si128(), stepx);
+                blockrow = _mm_add_epi32(blockrow, stepy);
+            }
+
+            readindex = (readindex + 1) & 4095;
+            m_geometrybuffer.m_readerindex = readindex;
+        }
+
+        if (cachedrasterstate == 2)
+        {
+            m_transformindex = 0;
+            InterlockedCompareExchange(&m_rasterstate, 3, 2);
+        }
     }
 
     return;

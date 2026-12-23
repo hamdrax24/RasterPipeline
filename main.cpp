@@ -12,7 +12,7 @@ XMVECTOR g_camerato = XMVectorSet(0.f, 0.f, 0.f, 0.f);
 XMVECTOR g_cameradirection = XMVector3Normalize(g_camerato - g_cameraposition);
 XMVECTOR g_cameraup = XMVectorSet(0.f, 0.f, 1.f, 0.f);
 
-XMMATRIX g_scalematrix = XMMatrixScaling(15.f, 15.f, 15.f);
+XMMATRIX g_scalematrix = XMMatrixScaling(1.f, 1.f, 1.f);
 XMMATRIX g_projmatrix = XMMatrixPerspectiveFovLH(45.0f, float(m_width) / float(m_height), 1.f, 15000.f);
 XMMATRIX g_viewmatrix = XMMatrixLookToLH(g_cameraposition, g_cameradirection, g_cameraup);
 XMMATRIX g_projviewmatrix = XMMatrixMultiply(g_viewmatrix, g_projmatrix);
@@ -27,13 +27,11 @@ int main(int argc, char* args[])
 	SDL_Renderer* sdlrenderer = NULL;
 
 	// Setup multi-threading
+	std::thread geometrythread;
 	std::thread rasterthread;
-	std::thread mergethread0;
-	std::thread mergethread1;
 
-	SetThreadAffinityMask(mergethread0.native_handle(), 0x1);
-	SetThreadAffinityMask(mergethread0.native_handle(), 0x2);
-	SetThreadAffinityMask(rasterthread.native_handle(), 0x4);
+	SetThreadAffinityMask(geometrythread.native_handle(), 0x1);
+	SetThreadAffinityMask(rasterthread.native_handle(), 0x2);
 
 	LoadModel(g_vertexbuffer, g_indexbuffer);
 	
@@ -42,16 +40,13 @@ int main(int argc, char* args[])
 
 	float* vertexbuffer = g_vertexbuffer.data();
 	int32_t* indexbuffer = g_indexbuffer.data();
-
+	
 	uint32_t m_trianglecount = g_indexbuffer.size() / 3;
 
-	m_tileoutput[0] = (rastertile*)_aligned_malloc(524288 * sizeof(rastertile), 16);
-	m_tileoutput[1] = (rastertile*)_aligned_malloc(524288 * sizeof(rastertile), 16);
 	m_hizbuffer[0] = (uint16_t*)_aligned_malloc(m_blockswidth * m_blocksheight * sizeof(uint16_t), 16);
 	m_hizbuffer[1] = (uint16_t*)_aligned_malloc(m_blockswidth * m_blocksheight * sizeof(uint16_t), 16);
 	m_depthbuffer[0] = (uint16_t*)_aligned_malloc(m_blockswidth * m_blocksheight * sizeof(uint16_t) * 64, 64);
 	m_depthbuffer[1] = (uint16_t*)_aligned_malloc(m_blockswidth * m_blocksheight * sizeof(uint16_t) * 64, 64);
-	m_triangleoutput = (rasterzplane*)_aligned_malloc(524288 * sizeof(rasterzplane), 16);
 
 	// Preprocess values11
 	preprocess_indexbuffer(indexbuffer, m_trianglecount * 3);
@@ -85,11 +80,10 @@ int main(int argc, char* args[])
 			screensurface = SDL_GetWindowSurface(sdlwindow);
 
 			// Start threads
-			rasterthread = std::thread(raster_main, indexbuffer, vertexbuffer, m_trianglecount, mvp);
-			mergethread0 = std::thread(merge_main, 0);
-			mergethread1 = std::thread(merge_main, 1);
+			geometrythread = std::thread(geometry_main, indexbuffer, vertexbuffer, m_trianglecount, mvp);
+			rasterthread = std::thread(raster_main, 0);
 
-			float angle = 0;
+			float angle = 0;//M_PI / 2;
 			float angledt = M_PI / 1024.0f;
 			
 			int count = 0;
@@ -119,7 +113,7 @@ int main(int argc, char* args[])
 
 				auto raster_start = std::chrono::high_resolution_clock::now();
 
-				while (m_rasterstate != 2)
+				while (m_rasterstate != 3)
 				{
 					// Wait for rendering to finish, pause rather than spinwait
 					_mm_pause();
@@ -148,13 +142,9 @@ int main(int argc, char* args[])
 
 	m_rasterstate = 0;
 
+	geometrythread.join();
 	rasterthread.join();
-	mergethread0.join();
-	mergethread1.join();
 
-	_aligned_free(m_tileoutput[0]);
-	_aligned_free(m_tileoutput[1]);
-	_aligned_free(m_triangleoutput);
 	_aligned_free(m_hizbuffer[0]);
 	_aligned_free(m_hizbuffer[1]);
 	_aligned_free(m_depthbuffer[0]);
