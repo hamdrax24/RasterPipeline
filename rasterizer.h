@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <immintrin.h>
-#include <vector>
+#include <limits>
 
 // Helper Classes
 
@@ -47,7 +47,7 @@ struct triangleringbuffer
     {
         m_readerindex = 0;
         m_writerindex = 0;
-        m_trianglebuffer = (__m128i*)_aligned_malloc(4096 * 3 * sizeof(rastervertex), 16);
+        m_trianglebuffer = (__m128i*)_aligned_malloc(m_buffercapacity * 4 * sizeof(rastervertex), 16);
     }
 
     ~triangleringbuffer()
@@ -76,6 +76,8 @@ int32_t m_trianglecount = 0;
 int32_t m_tilecount[2] = { 0, 0 };
 
 int32_t m_swapindex = 0;
+
+static const float maxInvW = 1.84467430e+19;
 
 // Helper Functions
 
@@ -337,9 +339,9 @@ void blit_clear(int* colorbuffer, int pitch)
 // Main Functions
 void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, float* matrix)
 {
-    int packedindices[m_transform_batch_size * 3] = {};
-    int lookupindices[m_transform_batch_size * 3] = {};
-    float transformedcache[m_transform_batch_size * 3 * 4] = {};
+    int packedindices[m_transform_batch_size * 3];
+    int lookupindices[m_transform_batch_size * 3];
+    float transformedcache[m_transform_batch_size * 3 * 4];
     
     while (m_rasterstate)
     {
@@ -389,6 +391,13 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                     packedcount += mask_count;
                 }
 
+                // Pad to stop out of bounds lookup
+                int padcount = (indexcount & 24) >> 3;
+
+                for (int i = 0; i < padcount; i++)
+                {
+                    _mm256_store_si256((__m256i*)(lookupindices + indexcount + i), _mm256_setzero_si256());
+                }
 
                 indexbuffer += indexcount;
 
@@ -464,6 +473,8 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                 // Rasterize triangles
                 for (int k = 0; k < batchsize; k += 8)
                 {
+                    int l0 = lookupindices[k * 3 + 6] * 4;
+                    int l1 = lookupindices[k * 3 + 18] * 4;
                     __m256 v04 = _mm256_loadu2_m128(transformedcache + lookupindices[k * 3] * 4, transformedcache + lookupindices[k * 3 + 12] * 4);
                     __m256 v15 = _mm256_loadu2_m128(transformedcache + lookupindices[k * 3 + 3] * 4, transformedcache + lookupindices[k * 3 + 15] * 4);
                     __m256 v26 = _mm256_loadu2_m128(transformedcache + lookupindices[k * 3 + 6] * 4, transformedcache + lookupindices[k * 3 + 18] * 4);
@@ -505,6 +516,12 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                     __m256 invz1 = _mm256_div_ps(onefp, z1);
                     __m256 invz2 = _mm256_div_ps(onefp, z2);
 
+                    __m256 lowerBound = _mm256_set1_ps(-maxInvW);
+                    __m256 upperBound = _mm256_set1_ps(+maxInvW);
+                    invz0 = _mm256_min_ps(upperBound, _mm256_max_ps(lowerBound, invz0));
+                    invz1 = _mm256_min_ps(upperBound, _mm256_max_ps(lowerBound, invz1));
+                    invz2 = _mm256_min_ps(upperBound, _mm256_max_ps(lowerBound, invz2));
+
                     // Round to integer coordinate (20 : 4)
                     __m256i ix0 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(x0, invz0), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     __m256i iy0 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(y0, invz0), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
@@ -515,8 +532,15 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                     __m256i ix2 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(x2, invz2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     __m256i iy2 = _mm256_cvttps_epi32(_mm256_round_ps(_mm256_mul_ps(y2, invz2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 
+                    __m256 nearclip =  _mm256_or_ps(_mm256_cmp_ps(invz0, onefp, _CMP_GE_OQ), _mm256_or_ps(_mm256_cmp_ps(invz1, onefp, _CMP_GE_OQ), _mm256_cmp_ps(invz2, onefp, _CMP_GE_OQ)));
+                    bool needclipping = !_mm256_testz_ps(nearclip, nearclip);
+                    
+                    __m128i vertex0[8], vertex1[8], vertex2[8];
+                    transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
+                    transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
+                    transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
+
                     // Compute depth plane
-                    /*
                     __m256i planex = _mm256_and_si256(alignblock, ix0);
                     __m256i planey = _mm256_and_si256(alignblock, iy0);
 
@@ -544,12 +568,6 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                     
                     __m128 depthplane[8];
                     transpose256(planedx, planedy, planez, _mm256_castsi256_ps(planecoord), depthplane);
-                    */
-
-                    __m128i vertex0[8], vertex1[8], vertex2[8];
-                    transpose256i(ix0, iy0, _mm256_castps_si256(invz0), _mm256_castps_si256(i0), vertex0);
-                    transpose256i(ix1, iy1, _mm256_castps_si256(invz1), _mm256_castps_si256(i1), vertex1);
-                    transpose256i(ix2, iy2, _mm256_castps_si256(invz2), _mm256_castps_si256(i2), vertex2);
 
                     //Get bounding box of vertices
                     __m256i iminx = _mm256_min_epi32(ix0, _mm256_min_epi32(ix1, ix2));
@@ -602,26 +620,27 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                         uint32_t indextransposed = ((index << 1) & 7) | (index >> 2);
 
                         uint32_t writeindex = m_geometrybuffer.m_writerindex;
+                        uint32_t nextwrite = (writeindex + 1) & (m_geometrybuffer.m_buffercapacity - 1);
 
                         // Wait while list is full
-                        while ((writeindex + 1) == cachedreaderindex)
+                        while (nextwrite == cachedreaderindex)
                         {
                             cachedreaderindex = m_geometrybuffer.m_readerindex;
-                            //_mm_pause();
+                            _mm_pause();
                         }
 
                         // Store triangle verticies
-                        _mm_store_si128(&triangleoutput[writeindex * 3], vertex0[indextransposed]);
-                        _mm_store_si128(&triangleoutput[writeindex * 3 + 1], vertex1[indextransposed]);
-                        _mm_store_si128(&triangleoutput[writeindex * 3 + 2], vertex2[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 4], vertex0[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 4 + 1], vertex1[indextransposed]);
+                        _mm_store_si128(&triangleoutput[writeindex * 4 + 2], vertex2[indextransposed]);
+                        _mm_store_ps((float*) & triangleoutput[writeindex * 4 + 3], depthplane[indextransposed]);
 
-                        m_geometrybuffer.m_writerindex = (writeindex + 1) & 4095;
+                        m_geometrybuffer.m_writerindex = nextwrite;
                     }
                 } 
             }
             
             InterlockedCompareExchange(&m_rasterstate, 2, 1);
-            _mm_pause();
         }
     }
 
@@ -763,15 +782,14 @@ void raster_main(int threadindex)
         {
             cachedwriteindex = m_geometrybuffer.m_writerindex;
             cachedrasterstate = m_rasterstate;
-            //_mm_pause();
         }
 
         // Setup and raster triangle
         while (readindex != cachedwriteindex)
         {
-            __m128i tx = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3];
-            __m128i ty = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3 + 1];
-            __m128i tz = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 3 + 2];
+            __m128i tx = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4];
+            __m128i ty = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 1];
+            __m128i tz = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 2];
             __m128i tw = _mm_setzero_si128();
 
             __m128i min = _mm_min_epi32(tx, _mm_min_epi32(ty, tz));
@@ -789,6 +807,22 @@ void raster_main(int threadindex)
 
             offsetx = _mm_sub_epi32(offsetx, tx);
             offsety = _mm_sub_epi32(offsety, ty);
+
+            // Setup Z plane
+            rasterzplane zplane = ((rasterzplane*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 3];
+            __m256 depthdx = _mm256_set1_ps(zplane.planedx * 16.0f);
+            __m256 depthdy = _mm256_set1_ps(zplane.planedy * 16.0f);
+
+            int startx = zplane.x;
+            int starty = zplane.y;
+
+            __m256 startdepth = _mm256_fmadd_ps(depthdx, _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 0.5f, 1.5f, 2.5f, 3.5f),
+                _mm256_fmadd_ps(depthdy, _mm256_setr_ps(0.5f, 0.5f, 0.5f, 0.5f, 1.5f, 1.5f, 1.5f, 1.5f),
+                    _mm256_set1_ps(zplane.planez)));
+
+            depthdx = _mm256_mul_ps(depthdx, _mm256_set1_ps(8.0f));
+            depthdy = _mm256_mul_ps(depthdy, _mm256_set1_ps(8.0f));
+
 
             __m128i stepx = _mm_sub_epi32(ty, _mm_shuffle_epi32(ty, 0xc9));
             __m128i stepy = _mm_sub_epi32(_mm_shuffle_epi32(tx, 0xc9), tx);
@@ -818,7 +852,6 @@ void raster_main(int threadindex)
             // Trivial test setup
             __m128i trivialedge = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
             trivialedge = _mm_srai_epi32(trivialedge, 1);
-
 
             int stepdir = 1;
             int xrow = minx;
@@ -883,13 +916,20 @@ void raster_main(int threadindex)
                             blockmask = _mm_blend_epi32(_mm_set1_epi32(-1), mask2, 0x03);
                         }
 
+                        __m256 depth0 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(x - startx), _mm256_fmadd_ps(depthdy, _mm256_set1_ps(y - starty), startdepth));
+
+                        __m256 depth1 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(0.5f), depth0);
+                        __m256 depth8 = _mm256_add_ps(depthdy, depth0);
+                        __m256 depth9 = _mm256_add_ps(depthdy, depth1);
+
                         // Pack depth
-                        __m256i d0 = _mm256_cmpeq_epi16(_mm256_setzero_si256(), _mm256_setzero_si256());
+                        __m256i d0 = compressdepth(depth0, depth1);
+                        __m256i d4 = compressdepth(depth8, depth9);
 
                         // Interpolate remaining values in packed space
-                        __m256i d2 = d0;
-                        __m256i d1 = d0;
-                        __m256i d3 = d0;
+                        __m256i d2 = _mm256_avg_epu16(d0, d4);
+                        __m256i d1 = _mm256_avg_epu16(d0, d2);
+                        __m256i d3 = _mm256_avg_epu16(d2, d4);
 
                         if (!_mm_test_all_ones(blockmask))
                         {
@@ -914,8 +954,6 @@ void raster_main(int threadindex)
                             d3 = _mm256_max_epu16(_mm256_load_si256(ptr + 3), d3);
                         }
                         
-
-
                         _mm256_store_si256(ptr + 0, d0);
                         _mm256_store_si256(ptr + 1, d1);
                         _mm256_store_si256(ptr + 2, d2);
@@ -994,13 +1032,20 @@ void raster_main(int threadindex)
                             blockmask = _mm_blend_epi32(_mm_set1_epi32(-1), mask2, 0x03);
                         }
 
+                        __m256 depth0 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(x - startx), _mm256_fmadd_ps(depthdy, _mm256_set1_ps(y - starty), startdepth));
+
+                        __m256 depth1 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(0.5f), depth0);
+                        __m256 depth8 = _mm256_add_ps(depthdy, depth0);
+                        __m256 depth9 = _mm256_add_ps(depthdy, depth1);
+
                         // Pack depth
-                        __m256i d0 = _mm256_cmpeq_epi16(_mm256_setzero_si256(), _mm256_setzero_si256());
+                        __m256i d0 = compressdepth(depth0, depth1);
+                        __m256i d4 = compressdepth(depth8, depth9);
 
                         // Interpolate remaining values in packed space
-                        __m256i d2 = d0;
-                        __m256i d1 = d0;
-                        __m256i d3 = d0;
+                        __m256i d2 = _mm256_avg_epu16(d0, d4);
+                        __m256i d1 = _mm256_avg_epu16(d0, d2);
+                        __m256i d3 = _mm256_avg_epu16(d2, d4);
                         
                         if (!_mm_test_all_ones(blockmask))
                         {
