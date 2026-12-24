@@ -468,8 +468,6 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                 const __m256i screenminy = _mm256_set1_epi32(-m_height << 3);
                 const __m256i screenmaxy = _mm256_set1_epi32(m_height << 3);
 
-                int cachedreaderindex = m_geometrybuffer.m_readerindex;
-
                 // Rasterize triangles
                 for (int k = 0; k < batchsize; k += 8)
                 {
@@ -611,6 +609,7 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
                     uint32_t validmask = _mm256_movemask_ps(_mm256_castsi256_ps(validprimitive));
 
                     __m128i* triangleoutput = m_geometrybuffer.m_trianglebuffer;
+                    int cachedreaderindex = m_geometrybuffer.m_readerindex;
 
                     unsigned long index;
                     while (_BitScanForward(&index, validmask))
@@ -650,129 +649,30 @@ void geometry_main(int* index_buffer, float* vertex_buffer, int triangle_count, 
 void raster_main(int threadindex)
 {
     std::cout << "Merge thread " << threadindex << " running on thread: " << GetCurrentProcessorNumber() << "\n";
-    /*
-    while (m_rasterstate)
+
+    struct rasterstruct
     {
-        int processedtiles = 0;
-        int triangleindex = -1;
+        __m128i stepx;
+        __m128i stepy;       
+        __m128i blockrow;
+        __m128i slope;
 
-        __m256 startdepth = _mm256_setzero_ps();
-        __m256 depthdx = _mm256_setzero_ps();
-        __m256 depthdy = _mm256_setzero_ps();
-        int startx = 0, starty = 0;
-        bool finished = false;
+        __m128 blockinv;
+        rasterzplane zplane;
 
-        while (m_rasterstate && (m_rasterstate == 1))
-        {
-            int cachedtilecount = m_tilecount[threadindex];
+        int minx;
+        int miny;
+        int maxx;
+        int maxy;
+    };
 
-            while (processedtiles < (cachedtilecount & 0x7fffffff))
-            {
-                rastertile tile = m_tileoutput[threadindex][processedtiles++];
-
-                int x = tile.x;
-                int y = tile.y;
-
-                if (tile.triindex != triangleindex)
-                {
-                    triangleindex = tile.triindex;
-
-                    rasterzplane zplane = m_triangleoutput[tile.triindex];
-
-                    depthdx = _mm256_set1_ps(zplane.planedx * 16.0f);
-                    depthdy = _mm256_set1_ps(zplane.planedy * 16.0f);
-
-                    startx = zplane.x;
-                    starty = zplane.y;
-
-                    startdepth = _mm256_fmadd_ps(depthdx, _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 0.5f, 1.5f, 2.5f, 3.5f),
-                        _mm256_fmadd_ps(depthdy, _mm256_setr_ps(0.5f, 0.5f, 0.5f, 0.5f, 1.5f, 1.5f, 1.5f, 1.5f),
-                            _mm256_set1_ps(zplane.planez)));
-
-                    depthdx = _mm256_mul_ps(depthdx, _mm256_set1_ps(8.0f));
-                    depthdy = _mm256_mul_ps(depthdy, _mm256_set1_ps(8.0f));
-                }
-
-                uint16_t hiz = m_hizbuffer[m_swapindex][y * m_blockswidth + x];
-                uint64_t blockmask = tile.mask;
-                
-                __m256i* ptr = (__m256i*)(m_depthbuffer[m_swapindex] + (x + (y * m_blockswidth)) * 64);
-
-                __m256 depth0 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(x - startx), _mm256_fmadd_ps(depthdy, _mm256_set1_ps(y - starty), startdepth));
-
-                __m256 depth1 = _mm256_fmadd_ps(depthdx, _mm256_set1_ps(0.5f), depth0);
-                __m256 depth8 = _mm256_add_ps(depthdy, depth0);
-                __m256 depth9 = _mm256_add_ps(depthdy, depth1);
-
-                // Pack depth
-                __m256i d0 = compressdepth(depth0, depth1);
-                __m256i d4 = compressdepth(depth8, depth9);
-
-                // Interpolate remaining values in packed space
-                __m256i d2 = _mm256_avg_epu16(d0, d4);
-                __m256i d1 = _mm256_avg_epu16(d0, d2);
-                __m256i d3 = _mm256_avg_epu16(d2, d4);
-
-                if (blockmask != -1)
-                {
-                    __m128i A = _mm_cvtsi64x_si128(blockmask);
-                    __m128i B = _mm_slli_epi64(A, 4);
-                    __m256i C = _mm256_inserti128_si256(_mm256_castsi128_si256(A), B, 1);
-                    __m256i rowmask = _mm256_unpacklo_epi8(C, C);
-
-                    d0 = _mm256_blendv_epi8(_mm256_setzero_si256(), d0, rowmask);
-                    d1 = _mm256_blendv_epi8(_mm256_setzero_si256(), d1, _mm256_slli_epi16(rowmask, 1));
-                    d2 = _mm256_blendv_epi8(_mm256_setzero_si256(), d2, _mm256_slli_epi16(rowmask, 2));
-                    d3 = _mm256_blendv_epi8(_mm256_setzero_si256(), d3, _mm256_slli_epi16(rowmask, 3));
-                }
-
-                if (hiz != 1)
-                {
-                    // Merge depth values
-                    d0 = _mm256_max_epu16(_mm256_load_si256(ptr + 0), d0);
-                    d1 = _mm256_max_epu16(_mm256_load_si256(ptr + 1), d1);
-                    d2 = _mm256_max_epu16(_mm256_load_si256(ptr + 2), d2);
-                    d3 = _mm256_max_epu16(_mm256_load_si256(ptr + 3), d3);
-                }
-
-                _mm256_store_si256(ptr + 0, d0);
-                _mm256_store_si256(ptr + 1, d1);
-                _mm256_store_si256(ptr + 2, d2);
-                _mm256_store_si256(ptr + 3, d3);
-
-                // Update HiZ
-                __m256i newMinZ = _mm256_min_epu16(_mm256_min_epu16(d0, d1), _mm256_min_epu16(d2, d3));
-                __m128i newMinZ16 = _mm_minpos_epu16(_mm_min_epu16(_mm256_castsi256_si128(newMinZ), _mm256_extracti128_si256(newMinZ, 1)));
-
-                m_hizbuffer[m_swapindex][y * m_blockswidth + x] = uint16_t(uint32_t(_mm_cvtsi128_si32(newMinZ16)));
-            }
-
-            // Chech if the raster has stopped outputting tiles
-            if (!finished && (cachedtilecount < 0))
-            {
-                finished = true;
-
-                if (InterlockedAdd((volatile long*)&m_blitcount, 1) == 2)
-                {
-                    m_tilecount[0] = 0;
-                    m_tilecount[1] = 0;
-                    m_trianglecount = 0;
-                    m_blitcount = 0;
-
-                    // Needed so we don't overwrite when renderstate == 0
-                    InterlockedCompareExchange(&m_rasterstate, 2, 1);
-                }
-            };
-        };
-
-        // Pause while doing nothing
-        _mm_pause();
-    }*/
-
+    rasterstruct rasterbuffer[64];
+    
     uint64_t* masktable = m_coveragetable;
 
     while (m_rasterstate)
     {
+        int rastercount = 0;
         uint32_t readindex = m_geometrybuffer.m_readerindex;
         uint32_t cachedwriteindex = m_geometrybuffer.m_writerindex;
         uint32_t cachedrasterstate = m_rasterstate;
@@ -784,9 +684,11 @@ void raster_main(int threadindex)
             cachedrasterstate = m_rasterstate;
         }
 
-        // Setup and raster triangle
-        while (readindex != cachedwriteindex)
+        // Setup and triangles and buffer
+        while (readindex != cachedwriteindex && rastercount < 64)
         {
+            rasterstruct& tristruct = rasterbuffer[rastercount++];
+
             __m128i tx = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4];
             __m128i ty = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 1];
             __m128i tz = ((__m128i*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 2];
@@ -809,7 +711,64 @@ void raster_main(int threadindex)
             offsety = _mm_sub_epi32(offsety, ty);
 
             // Setup Z plane
-            rasterzplane zplane = ((rasterzplane*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 3];
+            tristruct.zplane = ((rasterzplane*)m_geometrybuffer.m_trianglebuffer)[readindex * 4 + 3];
+
+            __m128i stepx = _mm_sub_epi32(ty, _mm_shuffle_epi32(ty, 0xc9));
+            __m128i stepy = _mm_sub_epi32(_mm_shuffle_epi32(tx, 0xc9), tx);
+
+            tristruct.blockrow = offsetmad128(offsetx, stepx, offsety, stepy);
+
+            __m128i edgel = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
+            __m128  blockinv = _mm_mul_ps(_mm_cvtepi32_ps(edgel), _mm_set1_ps(0.125f));
+            blockinv = _mm_insert_ps(blockinv, _mm_set1_ps(1.0f), 0x30);
+
+            tristruct.blockinv = blockinv;
+            stepx = _mm_slli_epi32(stepx, 3);
+            stepy = _mm_slli_epi32(stepy, 3);
+
+            __m128i slope = stepx;
+            slope = _mm_abs_epi32(_mm_cvttps_epi32(_mm_mul_ps(_mm_div_ps(_mm_cvtepi32_ps(slope), blockinv), _mm_set1_ps(0.5f))));
+            tristruct.slope = _mm_slli_epi32(slope, 5); // Shift slope to make space for offset
+            tristruct.stepx = stepx;
+            tristruct.stepy = stepy;
+
+            // Convert from 20:4 to 20:0
+            tristruct.minx = (minx >> 7) + (m_blockswidth >> 1);
+            tristruct.miny = (miny >> 7) + (m_blocksheight >> 1);
+            tristruct.maxx = ((maxx + 0x7f) >> 7) + (m_blockswidth >> 1);
+            tristruct.maxy = ((maxy + 0x7f) >> 7) + (m_blocksheight >> 1);
+
+            readindex = (readindex + 1) & 4095;
+            m_geometrybuffer.m_readerindex = readindex;
+        }
+
+        // Raster buffered triangles
+        for (int i = 0; i < rastercount; i++)
+        {
+            rasterstruct& tristruct = rasterbuffer[i];
+
+            __m128i stepx = tristruct.stepx;
+            __m128i stepy = tristruct.stepy;
+            __m128i blockrow = tristruct.blockrow;
+            __m128i slope = tristruct.slope;
+
+            __m128  blockinv = tristruct.blockinv;
+
+            int minx = tristruct.minx;
+            int miny = tristruct.miny;
+            int maxx = tristruct.maxx;
+            int maxy = tristruct.maxy;
+
+            // Store control masks
+            __m128i xsign = _mm_cmplt_epi32(_mm_setzero_si128(), stepx);
+            __m128i ysign = _mm_cmplt_epi32(_mm_setzero_si128(), stepy);
+
+            // Trivial test setup
+            __m128i trivialedge = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
+            trivialedge = _mm_srai_epi32(trivialedge, 1);
+
+            // Setup Z plane
+            rasterzplane zplane = tristruct.zplane;
             __m256 depthdx = _mm256_set1_ps(zplane.planedx * 16.0f);
             __m256 depthdy = _mm256_set1_ps(zplane.planedy * 16.0f);
 
@@ -822,36 +781,6 @@ void raster_main(int threadindex)
 
             depthdx = _mm256_mul_ps(depthdx, _mm256_set1_ps(8.0f));
             depthdy = _mm256_mul_ps(depthdy, _mm256_set1_ps(8.0f));
-
-
-            __m128i stepx = _mm_sub_epi32(ty, _mm_shuffle_epi32(ty, 0xc9));
-            __m128i stepy = _mm_sub_epi32(_mm_shuffle_epi32(tx, 0xc9), tx);
-
-            __m128i blockrow = offsetmad128(offsetx, stepx, offsety, stepy);
-
-            __m128i edgel = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
-            __m128  blockinv = _mm_mul_ps(_mm_cvtepi32_ps(edgel), _mm_set1_ps(0.125f));
-            blockinv = _mm_insert_ps(blockinv, _mm_set1_ps(1.0f), 0x30);
-            stepx = _mm_slli_epi32(stepx, 3);
-            stepy = _mm_slli_epi32(stepy, 3);
-
-            __m128i slope = stepx;
-            slope = _mm_abs_epi32(_mm_cvttps_epi32(_mm_mul_ps(_mm_div_ps(_mm_cvtepi32_ps(slope), blockinv), _mm_set1_ps(0.5f))));
-            slope = _mm_slli_epi32(slope, 5); // Shift slope to make space for offset
-            
-            // Convert from 20:4 to 20:0
-            minx = (minx >> 7) + (m_blockswidth >> 1);
-            miny = (miny >> 7) + (m_blocksheight >> 1);
-            maxx = ((maxx + 0x7f) >> 7) + (m_blockswidth >> 1);
-            maxy = ((maxy + 0x7f) >> 7) + (m_blocksheight >> 1);
-
-            // Store control masks
-            __m128i xsign = _mm_cmplt_epi32(_mm_setzero_si128(), stepx);
-            __m128i ysign = _mm_cmplt_epi32(_mm_setzero_si128(), stepy);
-            
-            // Trivial test setup
-            __m128i trivialedge = _mm_add_epi32(_mm_abs_epi32(stepx), _mm_abs_epi32(stepy));
-            trivialedge = _mm_srai_epi32(trivialedge, 1);
 
             int stepdir = 1;
             int xrow = minx;
@@ -944,7 +873,7 @@ void raster_main(int threadindex)
                             d3 = _mm256_blendv_epi8(_mm256_setzero_si256(), d3, _mm256_slli_epi16(rowmask, 3));
                         }
 
-                        
+
                         if (hiz != 1)
                         {
                             // Merge depth values
@@ -953,7 +882,7 @@ void raster_main(int threadindex)
                             d2 = _mm256_max_epu16(_mm256_load_si256(ptr + 2), d2);
                             d3 = _mm256_max_epu16(_mm256_load_si256(ptr + 3), d3);
                         }
-                        
+
                         _mm256_store_si256(ptr + 0, d0);
                         _mm256_store_si256(ptr + 1, d1);
                         _mm256_store_si256(ptr + 2, d2);
@@ -1046,7 +975,7 @@ void raster_main(int threadindex)
                         __m256i d2 = _mm256_avg_epu16(d0, d4);
                         __m256i d1 = _mm256_avg_epu16(d0, d2);
                         __m256i d3 = _mm256_avg_epu16(d2, d4);
-                        
+
                         if (!_mm_test_all_ones(blockmask))
                         {
                             __m128i A = blockmask;
@@ -1097,11 +1026,9 @@ void raster_main(int threadindex)
                 stepx = _mm_sub_epi32(_mm_setzero_si128(), stepx);
                 blockrow = _mm_add_epi32(blockrow, stepy);
             }
-
-            readindex = (readindex + 1) & 4095;
-            m_geometrybuffer.m_readerindex = readindex;
         }
 
+        
         if (cachedrasterstate == 2)
         {
             m_transformindex = 0;
